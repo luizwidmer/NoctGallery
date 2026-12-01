@@ -96,7 +96,7 @@ struct GallerySettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     if model.hasTemporaryShareFiles {
-                        Button("Clear Temporary Share Files", systemImage: "trash") {
+                        Button("Clear Temporary Media", systemImage: "trash") {
                             Task { await model.purgeTemporaryExports() }
                         }
                     }

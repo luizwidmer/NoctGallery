@@ -46,7 +46,8 @@ enum GalleryFileImport {
             return PreparedGalleryMedia(url: source, fileExtension: suffix, kind: .photo, width: swap ? height : width, height: swap ? width : height,
                 duration: 0, thumbnail: data, resources: [resource], originalKind: GalleryOriginalFormats.isRAW(identifier) ? .rawPhoto : nil)
         }
-        let asset = AVURLAsset(url: source)
+        let asset = try GalleryLocalMovie.asset(at: source)
+        try await GalleryLocalMovie.requireSelfContainedMedia(in: asset)
         let duration = try await asset.load(.duration)
         let tracks = try await asset.loadTracks(withMediaType: .video)
         guard duration.seconds.isFinite, duration.seconds > 0, duration.seconds <= 600, tracks.count == 1, let track = tracks.first else { throw VideoSanitizer.VideoError.unsupported }
@@ -55,10 +56,31 @@ enum GalleryFileImport {
               [transform.a, transform.b, transform.c, transform.d, transform.tx, transform.ty].allSatisfy(\.isFinite) else { throw VideoSanitizer.VideoError.unsupported }
         let rect = CGRect(origin: .zero, size: size).applying(transform)
         guard rect.width.isFinite, rect.height.isFinite, rect.width >= 1, rect.height >= 1, max(rect.width, rect.height) <= 16_384 else { throw VideoSanitizer.VideoError.unsupported }
-        let type = declaredType.flatMap { GalleryOriginalFormats.suffix(for: $0) != nil && UTType($0)?.conforms(to: .movie) == true ? $0 : nil } ?? UTType.quickTimeMovie.identifier
+        let type = try movieType(at: source, declaredType: declaredType)
         let suffix = GalleryOriginalFormats.suffix(for: type) ?? "mov"
         return PreparedGalleryMedia(url: source, fileExtension: suffix, kind: .video, width: Int(rect.width), height: Int(rect.height),
             duration: duration.seconds, thumbnail: try await VideoSanitizer.thumbnail(url: source),
             resources: [.init(url: source, fileExtension: suffix, role: .video, typeIdentifier: type)])
+    }
+
+    private static func movieType(at url: URL, declaredType: String?) throws -> String {
+        // Modern MOV, MP4 and M4V files identify their container in the leading
+        // file-type box. Older QuickTime files may omit the box altogether.
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        if let header = try file.read(upToCount: 16), header.count == 16,
+           header[4..<8].elementsEqual("ftyp".utf8),
+           let brand = String(bytes: header[8..<12], encoding: .ascii) {
+            switch brand {
+            case "qt  ": return UTType.quickTimeMovie.identifier
+            case "M4V ", "M4VH", "M4VP": return AVFileType.m4v.rawValue
+            case "isom", "mp41", "mp42", "avc1", "iso2", "iso3", "iso4", "iso5", "iso6",
+                 "iso7", "iso8", "iso9": return UTType.mpeg4Movie.identifier
+            default: break
+            }
+        }
+        if let declaredType, GalleryOriginalFormats.suffix(for: declaredType) != nil,
+           UTType(declaredType)?.conforms(to: .movie) == true { return declaredType }
+        return UTType.quickTimeMovie.identifier
     }
 }

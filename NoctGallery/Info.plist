@@ -57,12 +57,6 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>AppSupportTipProductIDs</key>
-	<array>
-		<string>com.luizwidmer.noctgallery.tip.small</string>
-		<string>com.luizwidmer.noctgallery.tip.medium</string>
-		<string>com.luizwidmer.noctgallery.tip.large</string>
-	</array>
 	<key>AppSupportAppleID</key>
 	<string>6810294404</string>
 	<key>AppSupportURL</key>

@@ -93,6 +93,35 @@ final class GalleryLockTests: XCTestCase {
         catch GalleryLockError.rejected {}
     }
 
+    @MainActor
+    func testDuressRecoveryUnlockRequiresAnUninterruptedPINAttempt() async throws {
+        enum Recovery { case uninterrupted, locked, relaunched }
+        for scenario in [Recovery.uninterrupted, .locked, .relaunched] {
+            let store = GalleryLockStore(persistence: MemoryGalleryLockPersistence())
+            _ = try await store.configure(mode: .pin, pin: "482951", keys: [])
+            _ = try await store.setDuress(.retainDecoys, pin: "638204", decoyIDs: [UUID().uuidString.lowercased()])
+            var controller = GalleryLockController(store: store)
+            await controller.load()
+            await controller.submitPIN("638204")
+            let committed = try XCTUnwrap(controller.pendingDuress)
+            switch scenario {
+            case .uninterrupted: break
+            case .locked: controller.lock()
+            case .relaunched:
+                controller = GalleryLockController(store: store)
+                await controller.load()
+                XCTAssertEqual(controller.pendingDuress?.id, committed.id)
+            }
+            try await controller.finishDuress(committed, unlock: true)
+            XCTAssertNil(controller.pendingDuress)
+            XCTAssertEqual(controller.isUnlocked, scenario == .uninterrupted)
+            if !controller.isUnlocked {
+                await controller.submitPIN("638204")
+                XCTAssertTrue(controller.isUnlocked)
+            }
+        }
+    }
+
     func testDuressCannotReusePINOrEnableEmptyDecoySet() async throws {
         let store = GalleryLockStore(persistence: MemoryGalleryLockPersistence())
         _ = try await store.configure(mode: .pin, pin: "482951", keys: [])

@@ -53,10 +53,14 @@ struct GalleryOrganizeView: View {
     @State private var tags = ""
     @State private var showsAlbums = false
     @State private var loaded = false
+    @State private var replacingTags = false
     @State private var confirmsTags = false
-    @State private var savedTags = false
+    @State private var tagStatus: String?
+
+    private var addingTags: Bool { ids.count > 1 && !replacingTags }
 
     var body: some View {
+        let values = try? GalleryOrganization.tags(from: tags)
         NavigationStack {
             Form {
                 Section("Albums") {
@@ -76,14 +80,28 @@ struct GalleryOrganizeView: View {
                     Button("Manage Albums", systemImage: "folder.badge.plus") { showsAlbums = true }
                 }
                 Section {
+                    if ids.count > 1 {
+                        Picker("Tag action", selection: $replacingTags) {
+                            Text("Add").tag(false)
+                            Text("Replace").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("organize.tagAction")
+                    }
                     TextField("travel, family, documents", text: $tags, axis: .vertical)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
                         .accessibilityLabel("Tags separated by commas")
-                    Button(ids.count == 1 ? "Save Tags" : "Replace Tags on \(ids.count) Items") {
-                        if ids.count > 1 { confirmsTags = true } else { saveTags() }
-                    }.disabled((try? GalleryOrganization.tags(from: tags)) == nil)
-                    if savedTags { Label("Tags saved", systemImage: "checkmark.circle").foregroundStyle(.green) }
-                } header: { Text("Tags") } footer: { Text("Up to 32 tags, separated by commas; 40 characters each. Leave empty to remove tags.") }
+                    Button(tagActionTitle(clearing: values?.isEmpty == true)) {
+                        if replacingTags { confirmsTags = true } else { saveTags() }
+                    }
+                    .disabled(values == nil || (addingTags && values?.isEmpty == true) || tagStatus != nil)
+                    .accessibilityIdentifier("organize.saveTags")
+                    if let tagStatus { Label(tagStatus, systemImage: "checkmark.circle").foregroundStyle(.green) }
+                } header: { Text("Tags") } footer: {
+                    Text(addingTags
+                         ? "Separate tags with commas. Each item keeps its current tags and can hold up to 32 tags of 40 characters each."
+                         : "Enter up to 32 comma-separated tags of 40 characters each. Leave the field empty to clear the tags.")
+                }
             }
             .disabled(model.isOrganizing)
             .navigationTitle(ids.count == 1 ? "Albums & Tags" : "Organize \(ids.count) Items")
@@ -96,19 +114,27 @@ struct GalleryOrganizeView: View {
                 }
             }
             .sheet(isPresented: $showsAlbums) { GalleryAlbumsView() }
-            .onChange(of: tags) { _, _ in savedTags = false }
-            .confirmationDialog("Replace tags on every selected item?", isPresented: $confirmsTags) {
-                Button("Replace Tags") { saveTags() }
+            .onChange(of: tags) { _, _ in tagStatus = nil }
+            .onChange(of: replacingTags) { _, _ in tagStatus = nil }
+            .confirmationDialog(values?.isEmpty == true ? "Clear all tags on \(ids.count) items?" : "Replace all tags on \(ids.count) items?",
+                                isPresented: $confirmsTags, titleVisibility: .visible) {
+                Button(values?.isEmpty == true ? "Clear Tags" : "Replace Tags", role: .destructive) { saveTags() }
             }
         }
     }
 
+    private func tagActionTitle(clearing: Bool) -> String {
+        if ids.count == 1 { return "Save Tags" }
+        if addingTags { return "Add Tags to \(ids.count) Items" }
+        return clearing ? "Clear Tags on \(ids.count) Items" : "Replace Tags on \(ids.count) Items"
+    }
+
     private func saveTags() {
         guard let values = try? GalleryOrganization.tags(from: tags) else { return }
+        let edit: GalleryOrganizationEdit = addingTags ? .addTags(values) : .tags(values)
+        let message = addingTags ? "Tags added" : (values.isEmpty ? "Tags cleared" : "Tags saved")
         Task {
-            model.errorMessage = nil
-            await model.organize(ids, edit: .tags(values))
-            savedTags = model.errorMessage == nil
+            if await model.organize(ids, edit: edit) { tagStatus = message }
         }
     }
 }

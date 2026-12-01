@@ -1,4 +1,5 @@
 import CryptoKit
+import Photos
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
@@ -90,6 +91,73 @@ final class GalleryNextUpdateTests: XCTestCase {
         XCTAssertTrue(deleted.isEmpty); XCTAssertNil(organization.items[item.id])
     }
 
+    func testPhotosPermissionRefreshAfterSettingsKeepsPhotosDisconnectedUntilOptIn() async throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "GalleryPhotosPermission-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = GallerySettingsStore(service: suite, defaults: defaults)
+        defer { try? settings.purge(); defaults.removePersistentDomain(forName: suite) }
+        let credentials = GalleryLockStore(persistence: MemoryGalleryLockPersistence())
+        _ = try await credentials.configure(mode: .off, pin: "", keys: [])
+        var status = PHAuthorizationStatus.denied
+        let library = PhotoLibraryService(authorizationStatus: { status })
+        let model = GalleryViewModel(library: library,
+            exportStore: TemporaryExportStore(rootURL: root.appendingPathComponent("exports")),
+            privateStore: PrivateMediaStore(root: root.appendingPathComponent("vault"), keys: MemoryPrivateMediaKeys()),
+            workStore: MediaWorkStore(root: root.appendingPathComponent("work")), defaults: defaults,
+            lock: GalleryLockController(store: credentials), preferencesDomain: suite, settingsStore: settings,
+            inbox: GalleryImportInbox(root: root.appendingPathComponent("inbox")), inboxKeys: NextUpdateInboxKeys())
+        await model.start()
+        XCTAssertEqual(model.authorizationStatus, .denied)
+
+        status = .limited
+        model.refreshPhotosAuthorization()
+
+        XCTAssertEqual(model.authorizationStatus, .limited)
+        XCTAssertFalse(model.photosConnected)
+        XCTAssertFalse(model.canReadLibrary)
+        XCTAssertTrue(model.assets.isEmpty)
+    }
+
+    func testFailedRecoveryReadDoesNotPublishPartiallyUnlockedVault() async throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "GalleryUnlockRecovery-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = GallerySettingsStore(service: suite, defaults: defaults)
+        defer { try? settings.purge(); defaults.removePersistentDomain(forName: suite) }
+        let credentials = GalleryLockStore(persistence: MemoryGalleryLockPersistence())
+        _ = try await credentials.configure(mode: .off, pin: "", keys: [])
+        let vault = root.appendingPathComponent("vault")
+        let store = PrivateMediaStore(root: vault, keys: MemoryPrivateMediaKeys())
+        let active = try await save(store, root: root)
+        let retained = try await save(store, root: root)
+        let session = try await store.currentSession()
+        _ = try await store.setRecentlyDeleted(enabled: true, session: session)
+        try await store.remove(ids: [retained.id], session: session)
+        let retainedRecord = vault.appendingPathComponent(retained.id).appendingPathComponent("record.sealed")
+        let savedRecord = root.appendingPathComponent("recovery-fixture.sealed")
+        await store.lock()
+        try FileManager.default.moveItem(at: retainedRecord, to: savedRecord)
+
+        let model = GalleryViewModel(exportStore: TemporaryExportStore(rootURL: root.appendingPathComponent("exports")),
+            privateStore: store, workStore: MediaWorkStore(root: root.appendingPathComponent("work")), defaults: defaults,
+            lock: GalleryLockController(store: credentials), preferencesDomain: suite, settingsStore: settings,
+            inbox: GalleryImportInbox(root: root.appendingPathComponent("inbox")), inboxKeys: NextUpdateInboxKeys())
+        await model.start()
+        let unlocked = await model.unlockPrivate()
+        XCTAssertFalse(unlocked)
+        XCTAssertFalse(model.privateUnlocked)
+        XCTAssertTrue(model.privateAssets.isEmpty)
+        XCTAssertTrue(model.organization.items.isEmpty)
+        XCTAssertTrue(model.recentlyDeletedItems.isEmpty)
+
+        try FileManager.default.moveItem(at: savedRecord, to: retainedRecord)
+        let retried = await model.unlockPrivate()
+        XCTAssertTrue(retried)
+        XCTAssertEqual(model.privateAssets.map(\.id), [active.id])
+        XCTAssertEqual(model.recentlyDeletedItems.map(\.id), [retained.id])
+    }
+
     func testImportsContinueAfterFailureRetryOnlyFailuresAndClearSessionState() async throws {
         let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(at: root) }
         let suite = "GalleryNextImport-" + UUID().uuidString
@@ -122,6 +190,13 @@ final class GalleryNextUpdateTests: XCTestCase {
         XCTAssertTrue(model.importReport?.outcomes.contains(where: { $0.status == .cancelled }) == true)
         let item = try XCTUnwrap(model.privateAssets.first)
         let before = await model.thumbnail(for: item, targetSize: CGSize(width: 200, height: 200))
+        XCTAssertNotNil(before)
+        model.lock.lock()
+        let lockedPreview = await model.thumbnail(for: item, targetSize: CGSize(width: 200, height: 200))
+        let savedWhileLocked = await model.organize([item.id], edit: .favorite(true))
+        XCTAssertNil(lockedPreview)
+        XCTAssertFalse(savedWhileLocked)
+        model.lock.activate()
         await model.organize([item.id], edit: .photoEdits(.init(quarterTurns: 1)))
         let after = await model.thumbnail(for: item, targetSize: CGSize(width: 200, height: 200))
         XCTAssertNotEqual(before?.size, after?.size, "Recipe changes must invalidate cached thumbnails")

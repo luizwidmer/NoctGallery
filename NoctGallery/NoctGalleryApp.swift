@@ -2,8 +2,7 @@ import SwiftUI
 
 @main
 struct NoctGalleryApp: App {
-    @StateObject private var support = AppSupportStore.shared
-
+    @UIApplicationDelegateAdaptor(GalleryScenePrivacyShield.self) private var privacyShield
     @StateObject private var model = GalleryViewModel(inbox: try? GalleryImportInbox.appInbox())
 
     var body: some Scene {

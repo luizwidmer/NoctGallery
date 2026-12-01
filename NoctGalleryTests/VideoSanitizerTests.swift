@@ -4,6 +4,23 @@ import XCTest
 @testable import NoctGallery
 
 final class VideoSanitizerTests: XCTestCase {
+    func testFilesImportKeepsSelfContainedMoviesAndIdentifiesCommonContainers() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try MediaFileProtection.prepareDirectory(directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        for (format, hint, suffix) in [(AVFileType.mov, AVFileType.mp4, "mov"), (.mp4, .mov, "mp4")] {
+            let source = directory.appendingPathComponent("clip." + suffix)
+            try await videoFixture(source, fileType: format)
+            let local = try GalleryLocalMovie.asset(at: source)
+            XCTAssertEqual(local.referenceRestrictions, .forbidAll)
+            let prepared = try await GalleryFileImport.inspect(source, declaredType: hint.rawValue)
+            XCTAssertEqual(prepared.fileExtension, suffix)
+            XCTAssertEqual(prepared.resources.first?.typeIdentifier, format.rawValue)
+            XCTAssertFalse(prepared.thumbnail.isEmpty)
+        }
+    }
+
     func testCleanVideoReencodesAndRemovesSourceMetadataAndHeaderDates() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try MediaFileProtection.prepareDirectory(directory)
@@ -132,27 +149,83 @@ final class VideoSanitizerTests: XCTestCase {
         let left = CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2)
         let right = CGRect(x: 0.65, y: 0.1, width: 0.2, height: 0.2)
         let cover = GalleryRedaction(rect: left, keyframes: [.init(time: 0, rect: left), .init(time: 1, rect: right)])
-        let output = directory.appendingPathComponent("moving-cover.mov")
-        _ = try await VideoSanitizer.sanitize(asset: AVURLAsset(url: source), to: output, profile: nil,
-            edits: .init(redactions: [cover], trimStart: 0.2, trimEnd: 0.9))
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: output))
-        generator.requestedTimeToleranceBefore = .zero; generator.requestedTimeToleranceAfter = .zero
-        for outputTime in [0.1, 0.5] {
-            let frame = try await generator.image(at: CMTime(seconds: outputTime, preferredTimescale: 600)).image
-            let context = try XCTUnwrap(CGContext(data: nil, width: frame.width, height: frame.height, bitsPerComponent: 8,
-                bytesPerRow: frame.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
-            context.draw(frame, in: CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
-            let samples = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
-            let expected = cover.rect(at: outputTime + 0.2)
-            let center = (Int(expected.midY * Double(frame.height)) * frame.width + Int(expected.midX * Double(frame.width))) * 4
-            let uncovered = ((frame.height - 4) * frame.width + 4) * 4
-            XCTAssertGreaterThan(samples[center], 60, "Blur must retain color instead of inserting black")
-            XCTAssertLessThan(samples[center], 200)
-            XCTAssertLessThan(abs(Int(samples[center]) - Int(samples[center + 8])), 25,
-                              "Blur must smooth the area at its original timestamp after trimming")
-            XCTAssertGreaterThan(samples[uncovered], 30, "Content outside the cover must survive")
-            XCTAssertGreaterThan(abs(Int(samples[uncovered]) - Int(samples[uncovered + 8])), 60)
+        for style in GalleryRedactionStyle.allCases {
+            var movingArea = cover
+            movingArea.style = style
+            let output = directory.appendingPathComponent("moving-\(style.rawValue).mov")
+            _ = try await VideoSanitizer.sanitize(asset: AVURLAsset(url: source), to: output, profile: nil,
+                edits: .init(redactions: [movingArea], trimStart: 0.2, trimEnd: 0.9))
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: output))
+            generator.requestedTimeToleranceBefore = .zero; generator.requestedTimeToleranceAfter = .zero
+            for outputTime in [0.1, 0.5] {
+                let frame = try await generator.image(at: CMTime(seconds: outputTime, preferredTimescale: 600)).image
+                let context = try XCTUnwrap(CGContext(data: nil, width: frame.width, height: frame.height, bitsPerComponent: 8,
+                    bytesPerRow: frame.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+                context.draw(frame, in: CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
+                let samples = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+                let expected = movingArea.rect(at: outputTime + 0.2)
+                let center = (Int(expected.midY * Double(frame.height)) * frame.width + Int(expected.midX * Double(frame.width))) * 4
+                let uncovered = ((frame.height - 4) * frame.width + 4) * 4
+                if style == .blur {
+                    XCTAssertGreaterThan(samples[center], 60, "Blur must retain color")
+                    XCTAssertLessThan(samples[center], 200)
+                    XCTAssertLessThan(abs(Int(samples[center]) - Int(samples[center + 8])), 25,
+                                      "Blur must smooth the area at its original timestamp after trimming")
+                } else {
+                    for channel in 0..<3 {
+                        XCTAssertLessThan(samples[center + channel], 22, "The moving cover must stay black after H.264 encoding")
+                    }
+                }
+                XCTAssertGreaterThan(samples[uncovered], 30, "Content outside the area must survive")
+                XCTAssertGreaterThan(abs(Int(samples[uncovered]) - Int(samples[uncovered + 8])), 60)
+            }
+        }
+    }
+
+    func testMovingOutlineLeavesItsBoundingBoxCornerClearInEncodedVideo() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try MediaFileProtection.prepareDirectory(directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.mov")
+        try await videoFixture(source)
+        let left = CGRect(x: 0.06, y: 0.08, width: 0.32, height: 0.5)
+        let right = CGRect(x: 0.54, y: 0.18, width: 0.4, height: 0.45)
+        let outline = [GalleryNormalizedPoint(x: 0, y: 0), .init(x: 1, y: 0), .init(x: 0, y: 1)]
+        for style in GalleryRedactionStyle.allCases {
+            let cover = GalleryRedaction(rect: left, keyframes: [.init(time: 0, rect: left), .init(time: 1, rect: right)],
+                                         style: style, outline: outline)
+            let url = directory.appendingPathComponent("outline-\(style.rawValue).mov")
+            _ = try await VideoSanitizer.sanitize(asset: AVURLAsset(url: source), to: url, profile: nil,
+                                                   edits: .init(redactions: [cover], trimStart: 0.2, trimEnd: 0.9))
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            for outputTime in [0.1, 0.5] {
+                let frame = try await generator.image(at: CMTime(seconds: outputTime, preferredTimescale: 600)).image
+                let context = try XCTUnwrap(CGContext(data: nil, width: frame.width, height: frame.height, bitsPerComponent: 8,
+                    bytesPerRow: frame.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+                context.draw(frame, in: CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
+                let samples = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+                let expected = cover.rect(at: outputTime + 0.2)
+                func offset(_ relativeX: Double, _ relativeY: Double) -> Int {
+                    let x = Int((expected.minX + expected.width * relativeX) * Double(frame.width))
+                    let y = Int((expected.minY + expected.height * relativeY) * Double(frame.height))
+                    return (y * frame.width + x) * 4
+                }
+                let selected = offset(0.24, 0.23)
+                let clearCorner = offset(0.8, 0.75)
+                if style == .blur {
+                    XCTAssertGreaterThan(samples[selected], 60)
+                    XCTAssertLessThan(samples[selected], 200)
+                    XCTAssertLessThan(abs(Int(samples[selected]) - Int(samples[selected + 8])), 25)
+                } else {
+                    XCTAssertLessThan(samples[selected], 22)
+                }
+                XCTAssertGreaterThan(abs(Int(samples[clearCorner]) - Int(samples[clearCorner + 8])), 60,
+                                     "Detail inside the bounding box but outside the contour must remain visible")
+            }
         }
     }
 
@@ -171,6 +244,97 @@ final class VideoSanitizerTests: XCTestCase {
         XCTAssertLessThan(first.rect.minX, seed.minX - 0.025)
         XCTAssertGreaterThan(last.rect.minX, seed.minX + 0.025)
         XCTAssertEqual(last.rect.minY, seed.minY, accuracy: 0.06)
+    }
+
+    func testEncodedOvalMovesAndChangesTiltInSourceTime() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try MediaFileProtection.prepareDirectory(directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.mov")
+        try await videoFixture(source)
+        let start = CGRect(x: 0.07, y: 0.13, width: 0.56, height: 0.72)
+        let end = start.offsetBy(dx: 0.27, dy: 0)
+        let first = GalleryOvalAxes(horizontal: CGPoint(x: 0.18, y: 0.18), vertical: CGPoint(x: -0.465, y: 0.465))
+        let last = GalleryOvalAxes(horizontal: CGPoint(x: 0.18, y: -0.18), vertical: CGPoint(x: 0.465, y: 0.465))
+        let cover = GalleryRedaction(rect: start, keyframes: [
+            .init(time: 0.2, rect: start, ovalAxes: first),
+            .init(time: 0.7, rect: end, ovalAxes: last)
+        ], style: .solid, isOval: true, ovalAxes: first)
+        let midpoint = 0.45
+        XCTAssertTrue(try XCTUnwrap(cover.ovalAxes(at: midpoint)).isValid)
+        XCTAssertEqual(cover.rect(at: midpoint).minX, 0.205, accuracy: 0.001)
+        var edited = cover
+        let axesBefore = cover.ovalAxes(at: midpoint)
+        edited.setRect(cover.rect(at: midpoint).offsetBy(dx: 0.01, dy: 0), at: midpoint)
+        XCTAssertEqual(edited.ovalAxes(at: midpoint), axesBefore)
+
+        let output = directory.appendingPathComponent("tilted.mov")
+        _ = try await VideoSanitizer.sanitize(asset: AVURLAsset(url: source), to: output, profile: nil,
+                                               edits: .init(redactions: [cover], trimStart: 0.1, trimEnd: 0.9))
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: output))
+        generator.requestedTimeToleranceBefore = .zero; generator.requestedTimeToleranceAfter = .zero
+        for (time, selectedX, clearX) in [(0.1, 0.76, 0.28), (0.6, 0.24, 0.72)] {
+            let frame = try await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image
+            let context = try XCTUnwrap(CGContext(data: nil, width: frame.width, height: frame.height, bitsPerComponent: 8,
+                bytesPerRow: frame.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+            context.draw(frame, in: CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
+            let samples = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            let bounds = cover.rect(at: time + 0.1)
+            let y = Int((bounds.minY + 0.25 * bounds.height) * Double(frame.height))
+            func red(_ fraction: Double) -> UInt8 {
+                let x = Int((bounds.minX + fraction * bounds.width) * Double(frame.width))
+                return samples[(y * frame.width + x) * 4]
+            }
+            XCTAssertLessThan(red(selectedX), 22)
+            XCTAssertGreaterThan(red(clearX), 26, "The opposite diagonal stays visible as the oval changes tilt.")
+        }
+    }
+
+    func testEncodedFaceOvalClipsAtFrameEdgeAndVanishesOutside() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try MediaFileProtection.prepareDirectory(directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.mov")
+        try await videoFixture(source)
+        let seed = CGRect(x: 0.05, y: 0.25, width: 0.5, height: 0.5)
+        let clipped = seed.offsetBy(dx: -0.35, dy: 0)
+        let outside = seed.offsetBy(dx: -0.60, dy: 0)
+        let cover = GalleryRedaction(rect: seed, keyframes: [
+            .init(time: 0, rect: seed, ovalAxes: .upright),
+            .init(time: 0.2, rect: clipped, ovalAxes: .upright, allowsOffscreen: true),
+            .init(time: 0.4, rect: outside, ovalAxes: .upright, allowsOffscreen: true),
+            .init(time: 0.6, rect: outside, ovalAxes: .upright, allowsOffscreen: true),
+            .init(time: 0.8, rect: clipped, ovalAxes: .upright, allowsOffscreen: true),
+            .init(time: 1, rect: seed, ovalAxes: .upright)
+        ], detectionKind: .face, style: .solid, isOval: true)
+        XCTAssertTrue(cover.isValid)
+        XCTAssertTrue(cover.pixelRect(width: 64, height: 48, time: 0.5).isEmpty)
+        var edited = cover
+        edited.setRect(cover.rect(at: 0.5), at: 0.5)
+        XCTAssertTrue(edited.isValid)
+        edited.keyframes[1].allowsOffscreen = false
+        XCTAssertFalse(edited.isValid)
+
+        let output = directory.appendingPathComponent("moving-face.mov")
+        _ = try await VideoSanitizer.sanitize(asset: AVURLAsset(url: source), to: output, profile: nil,
+                                               edits: .init(redactions: [cover]))
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: output))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        for time in [0.2, 0.5, 0.8] {
+            let frame = try await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image
+            let context = try XCTUnwrap(CGContext(data: nil, width: frame.width, height: frame.height, bitsPerComponent: 8,
+                bytesPerRow: frame.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+            context.draw(frame, in: CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
+            let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            let edge = pixels[(24 * frame.width + 2) * 4]
+            if time == 0.5 { XCTAssertGreaterThan(edge, 100) }
+            else { XCTAssertLessThan(edge, 22) }
+            let outsideEllipse = pixels[(14 * frame.width + 9) * 4]
+            XCTAssertGreaterThan(outsideEllipse, 100, "Clipping must not refit the oval into its on-screen bounds.")
+        }
     }
 
     func testRotationBecomesPixelsAndCancellationLeavesNoCopy() async throws {
@@ -361,8 +525,9 @@ final class VideoSanitizerTests: XCTestCase {
         XCTAssertEqual(writer.status, .completed)
     }
 
-    private func videoFixture(_ url: URL, rotated: Bool = false, timeScale: CMTimeScale = 30, timeStep: CMTimeValue = 1) async throws {
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+    private func videoFixture(_ url: URL, rotated: Bool = false, timeScale: CMTimeScale = 30, timeStep: CMTimeValue = 1,
+                              fileType: AVFileType = .mov) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: fileType)
         writer.movieTimeScale = timeScale
         let secret = AVMutableMetadataItem()
         secret.identifier = .quickTimeMetadataMake

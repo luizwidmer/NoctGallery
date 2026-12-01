@@ -48,9 +48,18 @@ actor TemporaryExportStore {
 
     func remove(_ url: URL) throws {
         guard contains(url) else { throw ExportError.invalidExportURL }
-        if fileManager.fileExists(atPath: url.path) {
-            try fileManager.removeItem(at: url)
+        try MediaFileProtection.removeIfPresent(url, using: fileManager)
+    }
+
+    /// Attempts every removal and reports whether older review copies still need cleanup.
+    func discard(_ urls: [URL]) throws -> Bool {
+        var firstFailure: Error?
+        for url in urls {
+            do { try remove(url) }
+            catch { firstFailure = firstFailure ?? error }
         }
+        if let firstFailure { throw firstFailure }
+        return !(try MediaFileProtection.contentsIfPresent(rootURL, using: fileManager)).isEmpty
     }
 
     func adoptVideo(_ source: URL, session expected: UUID) throws -> URL {
@@ -65,9 +74,7 @@ actor TemporaryExportStore {
     }
 
     func purgeAll() throws {
-        if fileManager.fileExists(atPath: rootURL.path) {
-            try fileManager.removeItem(at: rootURL)
-        }
+        try MediaFileProtection.removeIfPresent(rootURL, using: fileManager)
     }
 
     /// Invalidates work started before reset, including an export still decoding.

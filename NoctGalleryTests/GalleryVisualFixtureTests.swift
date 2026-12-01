@@ -1,4 +1,6 @@
 @preconcurrency import AVFoundation
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import UIKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -264,6 +266,120 @@ final class GalleryVisualFixtureTests: XCTestCase {
         }
     }
 
+    func testRenderSmartAlbumsAndBatchSharing() async throws {
+        try XCTSkipUnless(Self.isReviewHost && Bundle.main.bundleIdentifier?.hasSuffix(".gallery-features.visual-review") == true,
+            "Render only in the disposable review app.")
+        let suite = "GalleryEverydayUI-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = GallerySettingsStore(service: suite, defaults: defaults)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try MediaFileProtection.prepareDirectory(root)
+        defer { try? settings.purge(); defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        let store = PrivateMediaStore(root: root.appendingPathComponent("vault"), keys: MemoryPrivateMediaKeys())
+        let credentials = GalleryLockStore(persistence: MemoryGalleryLockPersistence())
+        _ = try await credentials.configure(mode: .off, pin: "", keys: [])
+        let model = GalleryViewModel(exportStore: TemporaryExportStore(rootURL: root.appendingPathComponent("exports")),
+            privateStore: store, workStore: MediaWorkStore(root: root.appendingPathComponent("work")), defaults: defaults,
+            lock: GalleryLockController(store: credentials), preferencesDomain: suite, settingsStore: settings)
+        _ = try await store.unlock()
+        let vaultSession = try await store.currentSession()
+        let photoURL = root.appendingPathComponent("fixture.jpg")
+        let codeFilter = CIFilter.qrCodeGenerator()
+        codeFilter.message = Data("Sample travel pass".utf8)
+        let code = try XCTUnwrap(codeFilter.outputImage)
+        let codeImage = try XCTUnwrap(CIContext().createCGImage(code, from: code.extent))
+        let photoData = Self.photo(0, useMarketingMedia: false, code: codeImage)
+        try photoData.write(to: photoURL)
+        let photo = try await store.save(file: photoURL, fileExtension: "jpg", kind: .photo, width: 960,
+            height: 720, duration: 0, thumbnail: photoData, profile: nil, session: vaultSession)
+        let clipURL = root.appendingPathComponent("fixture.mov")
+        let portraitURL = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "portrait", withExtension: "jpg"))
+        let portrait = try XCTUnwrap(UIImage(contentsOfFile: portraitURL.path)?.cgImage)
+        try await Self.video(clipURL, stillImage: portrait)
+        let clip = try await store.save(file: clipURL, fileExtension: "mov", kind: .video, width: 640,
+            height: 480, duration: 3, thumbnail: try await VideoSanitizer.thumbnail(url: clipURL), profile: nil, session: vaultSession)
+        _ = try await store.organize(ids: [photo.id], edit: .tags(["travel"]), session: vaultSession)
+        await model.start()
+        let unlocked = await model.unlockPrivate()
+        XCTAssertTrue(unlocked)
+        let album = GallerySmartAlbum(name: "Travel photos", rules: .init(kind: .photo, tag: "travel", sort: .newest))
+        try await model.editSmartAlbums(.save(album, replacing: false))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+
+        @discardableResult func capture(_ name: String, _ screen: AnyView) async throws -> UIImage {
+            let window = UIWindow(windowScene: scene)
+            window.frame = scene.screen.bounds
+            let host = UIHostingController(rootView: screen.environmentObject(model).environmentObject(model.lock).tint(NoctGalleryTheme.accent))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true; window.rootViewController = nil }
+            try await Task.sleep(for: .seconds(1))
+            host.view.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "gallery-1.0-\(name)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTAssertGreaterThan(image.size.width, 300)
+            return image
+        }
+
+        try await capture("library", AnyView(GalleryView(source: .privateLibrary)))
+        try await capture("smart-album-editor", AnyView(GallerySmartAlbumEditor(album: album, isNew: false)))
+        model.beginShare([photo, clip])
+        let request = try XCTUnwrap(model.shareRequest)
+        let frame = try await model.shareEditorImage(for: photo)
+        let suggestions = try await model.suggestSensitiveAreas(in: XCTUnwrap(frame.cgImage),
+            options: .init(faces: false, text: .sensitive, codes: true, sensitivity: .thorough), refineEdges: true)
+        XCTAssertTrue(suggestions.contains { $0.detectionKind == .text && $0.rect.midY > 0.5 },
+            "Auto Redact should recognize the sample reference number.")
+        XCTAssertTrue(suggestions.contains { $0.detectionKind == .code && $0.outline != nil },
+                      "Auto Redact should match the rotated code.")
+        let application = GalleryAutoRedactionApplication(suggestions, existing: [], at: 0, style: .solid)
+        let photoEdits = GalleryShareEdits(redactions: application.added)
+        let clipFrame = try await model.shareEditorImage(for: clip, time: 0.25)
+        let faces = try await model.suggestSensitiveAreas(in: XCTUnwrap(clipFrame.cgImage),
+            options: .init(faces: true, text: .off, codes: false), refineEdges: true)
+        var faceBlurs = GalleryAutoRedactionApplication(faces, existing: [], at: 0.25, style: .blur).added
+        XCTAssertFalse(faceBlurs.isEmpty)
+        let tracks = try await model.trackFaceOvals(for: clip, covers: faceBlurs, start: 0.25, end: 2.5)
+        for index in faceBlurs.indices {
+            XCTAssertTrue(faceBlurs[index].isOval)
+            faceBlurs[index].keyframes = try XCTUnwrap(tracks[faceBlurs[index].id])
+        }
+        try await capture("batch-editor", AnyView(GalleryShareFlowView(request: request, initialEdits: photoEdits)))
+        await model.prepareShares(assets: request.assets,
+            configuration: GalleryPreferences.configuration(format: "png", maximumDimension: 2_048, quality: 0.9),
+            profile: nil, itemEdits: [photo.id: photoEdits,
+                clip.id: .init(redactions: faceBlurs, trimStart: 0.25, trimEnd: 2.5, removeAudio: true)])
+        XCTAssertEqual(model.sharePayload?.items.count, 2, model.errorMessage ?? "Expected two encoded items.")
+        let editedPhoto = try XCTUnwrap(model.sharePayload?.items.first(where: { $0.kind == .photo }))
+        let inspectorImage = await editedPhoto.photoForReview(maximumEdge: 4_096)
+        let exported = try XCTUnwrap(inspectorImage)
+        XCTAssertEqual(exported.width, editedPhoto.inspection.width)
+        XCTAssertEqual(exported.height, editedPhoto.inspection.height)
+        let remainingCodes = try await model.suggestSensitiveAreas(in: exported,
+            options: .init(faces: false, text: .off, codes: true))
+        XCTAssertTrue(remainingCodes.isEmpty)
+        try await capture("batch-review", AnyView(GalleryShareFlowView(request: request)))
+        try await capture("exported-photo-inspector", AnyView(GalleryExportPhotoInspector(item: editedPhoto)))
+        let editedClip = try XCTUnwrap(model.sharePayload?.items.first { $0.kind == .video })
+        var displayedTime: CMTime?
+        let screen = try await capture("exported-video-inspector", AnyView(GalleryExportVideoInspector(
+            item: editedClip, startingAt: CMTime(value: 1, timescale: 1),
+            onEditFrame: { _ in }, onFrameInspected: { displayedTime = $0 })))
+        let displayed = try XCTUnwrap(displayedTime)
+        XCTAssertEqual(displayed.seconds, 1, accuracy: 0.05)
+        let source = try XCTUnwrap(editedClip.frameToEdit(at: displayed))
+        XCTAssertEqual(source.sourceTime.seconds, displayed.seconds + 0.25, accuracy: 0.001)
+        let screenText = try GalleryLocalAnalysis.text(in: XCTUnwrap(screen.cgImage))
+        XCTAssertTrue(screenText.localizedCaseInsensitiveContains("Edit This Frame"), screenText)
+        model.finishShare()
+        await model.lockPrivate()
+    }
+
     func testRenderNextUpdateScreensWithPhotographicMedia() async throws {
         try XCTSkipUnless(Self.isReviewHost && Bundle.main.bundleIdentifier?.hasSuffix(".gallery-features.visual-review") == true,
             "Render only in the disposable review app.")
@@ -366,9 +482,9 @@ final class GalleryVisualFixtureTests: XCTestCase {
         Bundle(for: GalleryVisualFixtureTests.self).url(forResource: "marketing-coast", withExtension: "jpg") != nil
     }
 
-    private static func photo(_ index: Int) -> Data {
+    private static func photo(_ index: Int, useMarketingMedia: Bool = true, code: CGImage? = nil) -> Data {
         let format = UIGraphicsImageRendererFormat(); format.scale = 1
-        if hasMarketingMedia {
+        if useMarketingMedia, hasMarketingMedia {
             let names = ["itinerary", "cafe", "mountains", "city", "coast"]
             let url = Bundle(for: GalleryVisualFixtureTests.self).url(forResource: "marketing-\(names[index % names.count])", withExtension: "jpg")!
             let image = UIImage(contentsOfFile: url.path)!
@@ -387,10 +503,17 @@ final class GalleryVisualFixtureTests: XCTestCase {
             title.draw(at: CGPoint(x: 135, y: 220), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 40), .foregroundColor: UIColor.darkGray])
             "DEMO  •  NO PERSONAL DATA".draw(at: CGPoint(x: 135, y: 310), withAttributes: [.font: UIFont.systemFont(ofSize: 28), .foregroundColor: UIColor.gray])
             "ABC 1234".draw(at: CGPoint(x: 135, y: 405), withAttributes: [.font: UIFont.monospacedSystemFont(ofSize: 52, weight: .medium), .foregroundColor: UIColor.black])
+            if let code {
+                context.cgContext.translateBy(x: 695, y: 386)
+                context.cgContext.rotate(by: .pi / 8)
+                context.cgContext.interpolationQuality = .none
+                UIImage(cgImage: code).draw(in: CGRect(x: -85, y: -85, width: 170, height: 170))
+            }
         }
     }
 
-    private static func video(_ url: URL, photoIndex: Int? = nil) async throws {
+    static func video(_ url: URL, photoIndex: Int? = nil, stillImage: CGImage? = nil,
+                      occludedFrames: Range<Int>? = nil) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: 640, AVVideoHeightKey: 480])
@@ -401,7 +524,7 @@ final class GalleryVisualFixtureTests: XCTestCase {
         writer.add(input)
         guard writer.startWriting() else { throw VideoSanitizer.VideoError.conversionFailed }
         writer.startSession(atSourceTime: .zero)
-        let still = try XCTUnwrap(UIImage(data: photo(photoIndex ?? (hasMarketingMedia ? 2 : 0)))?.cgImage)
+        let still = try XCTUnwrap(stillImage ?? UIImage(data: photo(photoIndex ?? (hasMarketingMedia ? 2 : 0)))?.cgImage)
         for index in 0..<90 {
             while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
             var optional: CVPixelBuffer?
@@ -411,11 +534,17 @@ final class GalleryVisualFixtureTests: XCTestCase {
             let context = try XCTUnwrap(CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: 640, height: 480,
                 bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpace(name: CGColorSpace.sRGB)!,
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue))
-            let zoom = hasMarketingMedia ? 1 + Double(index) / 1_800 : 1
-            context.draw(still, in: CGRect(x: -(zoom - 1) * 320, y: -(zoom - 1) * 240, width: 640 * zoom, height: 480 * zoom))
-            if !hasMarketingMedia {
+            let zoom = hasMarketingMedia || stillImage != nil ? 1 + Double(index) / 1_800 : 1
+            let scale = max(640 / CGFloat(still.width), 480 / CGFloat(still.height)) * zoom
+            let size = CGSize(width: CGFloat(still.width) * scale, height: CGFloat(still.height) * scale)
+            context.draw(still, in: CGRect(x: 320 - size.width / 2, y: 240 - size.height / 2, width: size.width, height: size.height))
+            if !hasMarketingMedia && stillImage == nil {
                 context.setFillColor(UIColor.systemYellow.cgColor)
                 context.fillEllipse(in: CGRect(x: index * 5, y: 10, width: 45, height: 45))
+            }
+            if occludedFrames?.contains(index) == true {
+                context.setFillColor(UIColor.black.cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: 640, height: 480))
             }
             CVPixelBufferUnlockBaseAddress(buffer, [])
             guard adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 30)) else { throw VideoSanitizer.VideoError.conversionFailed }

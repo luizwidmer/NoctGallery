@@ -13,7 +13,9 @@ final class ImportViewController: UIViewController {
     private let status = UILabel()
     private let save = UIButton(type: .system)
     private let cancellation = ImportCancellation()
+    private lazy var providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
     private var saving: Task<Void, Never>?
+    private var savedCount = 0
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -34,16 +36,14 @@ final class ImportViewController: UIViewController {
 
     @objc private func beginSave() {
         guard saving == nil else { return }
-        let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
         guard !providers.isEmpty, providers.count <= 20 else { status.text = "Choose up to 20 supported photos or videos."; return }
         save.isEnabled = false
         saving = Task {
-            var completed = 0
             do {
                 let inbox = try GalleryImportInbox.appInbox()
-                for provider in providers {
+                for provider in providers.dropFirst(savedCount) {
                     try Task.checkCancellation()
-                    status.text = "Encrypting \(completed + 1) of \(providers.count)…"
+                    status.text = "Encrypting \(savedCount + 1) of \(providers.count)…"
                     let type = try Self.supportedType(provider)
                     let token = cancellation
                     let _: URL = try await withCheckedThrowingContinuation { continuation in
@@ -56,12 +56,13 @@ final class ImportViewController: UIViewController {
                             } catch { continuation.resume(throwing: error) }
                         }
                     }
-                    completed += 1
+                    savedCount += 1
                 }
-                status.text = "Saved \(completed) encrypted files. Open Gallery to import them."
+                status.text = "Saved \(savedCount) encrypted files. Open Gallery to import them."
                 extensionContext?.completeRequest(returningItems: nil)
             } catch {
-                status.text = (completed > 0 ? "\(completed) files saved. " : "") + error.localizedDescription
+                status.text = (savedCount > 0 ? "\(savedCount) files saved. " : "") + error.localizedDescription
+                if savedCount > 0 { save.setTitle("Retry Remaining Files", for: .normal) }
                 save.isEnabled = true; saving = nil
             }
         }

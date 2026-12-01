@@ -73,9 +73,10 @@ struct GalleryVideoTimelineView: View {
                     Button("Next Keyframe") { if let next = keys.first(where: { $0.time > time + 0.001 }) { seek(next.time) } }
                 }.font(.subheadline)
             }
-            Text("Pink lines mark the selected blur’s keyframes. Blue waveform bands mark muted audio. Dimmed frames are outside the trim.")
+            Text("Pink lines mark the selected area’s keyframes. Blue waveform bands mark muted audio. Dimmed frames are outside the trim.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        .buttonStyle(.borderless)
         .task(id: asset.id) {
             do { let loaded = try await model.timeline(for: asset); if !Task.isCancelled { data = loaded } }
             catch { if !Task.isCancelled { self.error = "Timeline preview unavailable. You can still adjust the times below." } }

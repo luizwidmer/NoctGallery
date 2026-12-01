@@ -4,16 +4,29 @@ import Foundation
 /// Session graph mutations and capture completion state belong to one queue.
 /// The preview layer is the only external consumer of the capture session.
 final class PrivateCameraEngine: NSObject, @unchecked Sendable, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
-    let session = AVCaptureSession()
+    let session: AVCaptureSession
     private let queue = DispatchQueue(label: "NoctGallery.camera")
     private let photoOutput = AVCapturePhotoOutput()
-    private let movieOutput = AVCaptureMovieFileOutput()
+    private let movieOutput: AVCaptureMovieFileOutput
+    private let makeMicrophone: @Sendable () throws -> AVCaptureInput
     private var videoInput: AVCaptureDeviceInput?
-    private var audioInput: AVCaptureDeviceInput?
-    private var photoContinuation: CheckedContinuation<Data, Error>?
+    private var audioInput: AVCaptureInput?
+    private var pendingPhoto: (id: Int64, continuation: CheckedContinuation<Data, Error>)?
     private var movieContinuation: CheckedContinuation<URL, Error>?
-    private var recordingCancelled = false
+    private enum RecordingStop { case save, discard }
+    private var recordingStop: RecordingStop?
     private var configured = false
+
+    init(session: AVCaptureSession = AVCaptureSession(), movieOutput: AVCaptureMovieFileOutput = AVCaptureMovieFileOutput(),
+         makeMicrophone: @escaping @Sendable () throws -> AVCaptureInput = {
+             guard let device = AVCaptureDevice.default(for: .audio) else { throw CameraError.unavailable }
+             return try AVCaptureDeviceInput(device: device)
+         }) {
+        self.session = session
+        self.movieOutput = movieOutput
+        self.makeMicrophone = makeMicrophone
+        super.init()
+    }
 
     struct Controls: Sendable {
         var minimumZoom: Double = 1
@@ -74,7 +87,8 @@ final class PrivateCameraEngine: NSObject, @unchecked Sendable, AVCapturePhotoCa
         }
     }
 
-    func start() async throws {
+    @MainActor func start() async throws {
+        try Task.checkCancellation()
         try await perform {
             if !self.configured {
                 guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else { throw CameraError.unavailable }
@@ -98,19 +112,27 @@ final class PrivateCameraEngine: NSObject, @unchecked Sendable, AVCapturePhotoCa
         }
     }
 
-    func stop(cancelRecording: Bool = true) async {
-        try? await perform {
-            if self.movieOutput.isRecording {
-                self.recordingCancelled = cancelRecording
-                self.movieOutput.stopRecording()
-            }
+    func stop() {
+        queue.async {
+            self.requestRecordingStop(cancel: true)
+            self.pendingPhoto?.continuation.resume(throwing: CancellationError())
+            self.pendingPhoto = nil
             if self.session.isRunning { self.session.stopRunning() }
+            self.detachMicrophone()
         }
+    }
+
+    private func detachMicrophone() {
+        guard let input = audioInput else { return }
+        session.beginConfiguration()
+        session.removeInput(input)
+        audioInput = nil
+        session.commitConfiguration()
     }
 
     func flip() async throws {
         try await perform {
-            guard self.photoContinuation == nil, self.movieContinuation == nil else { throw CameraError.busy }
+            guard self.pendingPhoto == nil, self.movieContinuation == nil else { throw CameraError.busy }
             let position: AVCaptureDevice.Position = self.videoInput?.device.position == .back ? .front : .back
             guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) else { throw CameraError.unavailable }
             let new = try AVCaptureDeviceInput(device: device)
@@ -127,13 +149,14 @@ final class PrivateCameraEngine: NSObject, @unchecked Sendable, AVCapturePhotoCa
         }
     }
 
-    func photo(rotation: CGFloat, flash: AVCaptureDevice.FlashMode = .off) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
+    @MainActor func photo(rotation: CGFloat, flash: AVCaptureDevice.FlashMode = .off) async throws -> Data {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 guard self.session.isRunning else { continuation.resume(throwing: CameraError.unavailable); return }
-                guard self.photoContinuation == nil, self.movieContinuation == nil else { continuation.resume(throwing: CameraError.busy); return }
-                self.photoContinuation = continuation
+                guard self.pendingPhoto == nil, self.movieContinuation == nil else { continuation.resume(throwing: CameraError.busy); return }
                 let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+                self.pendingPhoto = (settings.uniqueID, continuation)
                 settings.photoQualityPrioritization = .quality
                 if self.photoOutput.supportedFlashModes.contains(flash) { settings.flashMode = flash }
                 if let connection = self.photoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(rotation) {
@@ -144,30 +167,25 @@ final class PrivateCameraEngine: NSObject, @unchecked Sendable, AVCapturePhotoCa
         }
     }
 
-    func record(to url: URL, rotation: CGFloat, audio: Bool) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+    @MainActor func record(to url: URL, rotation: CGFloat, audio: Bool) async throws -> URL {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
                     guard self.session.isRunning else { throw CameraError.unavailable }
-                    guard self.movieContinuation == nil, self.photoContinuation == nil else { throw CameraError.busy }
-                    self.session.beginConfiguration()
-                    if let old = self.audioInput { self.session.removeInput(old); self.audioInput = nil }
+                    guard self.movieContinuation == nil, self.pendingPhoto == nil else { throw CameraError.busy }
                     if audio {
-                        guard let device = AVCaptureDevice.default(for: .audio) else {
-                            self.session.commitConfiguration(); throw CameraError.unavailable
-                        }
-                        do {
-                            let input = try AVCaptureDeviceInput(device: device)
-                            guard self.session.canAddInput(input) else { throw CameraError.unavailable }
-                            self.session.addInput(input)
-                            self.audioInput = input
-                        } catch { self.session.commitConfiguration(); throw error }
+                        let input = try self.makeMicrophone()
+                        self.session.beginConfiguration()
+                        defer { self.session.commitConfiguration() }
+                        guard self.session.canAddInput(input) else { throw CameraError.unavailable }
+                        self.session.addInput(input)
+                        self.audioInput = input
                     }
-                    self.session.commitConfiguration()
                     if let connection = self.movieOutput.connection(with: .video), connection.isVideoRotationAngleSupported(rotation) {
                         connection.videoRotationAngle = rotation
                     }
-                    self.recordingCancelled = false
+                    self.recordingStop = nil
                     self.movieContinuation = continuation
                     self.movieOutput.startRecording(to: url, recordingDelegate: self)
                 } catch { continuation.resume(throwing: error) }
@@ -175,16 +193,40 @@ final class PrivateCameraEngine: NSObject, @unchecked Sendable, AVCapturePhotoCa
         }
     }
 
-    func finishRecording() async { try? await perform { if self.movieOutput.isRecording { self.movieOutput.stopRecording() } } }
+    func finishRecording() { queue.async { self.requestRecordingStop(cancel: false) } }
+
+    private func requestRecordingStop(cancel: Bool) {
+        guard movieContinuation != nil else { return }
+        if cancel { recordingStop = .discard }
+        else if recordingStop == nil { recordingStop = .save }
+        if movieOutput.isRecording { movieOutput.stopRecording() }
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL,
+                    from connections: [AVCaptureConnection]) {
+        queue.async {
+            if self.recordingStop != nil, self.movieOutput.isRecording { self.movieOutput.stopRecording() }
+        }
+    }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        let id = photo.resolvedSettings.uniqueID
         let data = photo.fileDataRepresentation()
         queue.async {
-            let continuation = self.photoContinuation
-            self.photoContinuation = nil
-            if let error { continuation?.resume(throwing: error) }
-            else if let data { continuation?.resume(returning: data) }
-            else { continuation?.resume(throwing: CameraError.captureFailed) }
+            guard self.pendingPhoto?.id == id, let continuation = self.pendingPhoto?.continuation else { return }
+            self.pendingPhoto = nil
+            if let error { continuation.resume(throwing: error) }
+            else if let data { continuation.resume(returning: data) }
+            else { continuation.resume(throwing: CameraError.captureFailed) }
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        let id = resolvedSettings.uniqueID
+        queue.async {
+            guard self.pendingPhoto?.id == id, let continuation = self.pendingPhoto?.continuation else { return }
+            self.pendingPhoto = nil
+            continuation.resume(throwing: error ?? CameraError.captureFailed)
         }
     }
 
@@ -193,14 +235,16 @@ final class PrivateCameraEngine: NSObject, @unchecked Sendable, AVCapturePhotoCa
         queue.async {
             let continuation = self.movieContinuation
             self.movieContinuation = nil
-            if self.recordingCancelled { continuation?.resume(throwing: CancellationError()) }
+            self.detachMicrophone()
+            if self.recordingStop == .discard { continuation?.resume(throwing: CancellationError()) }
             else if let error, (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
                 continuation?.resume(throwing: error)
             } else { continuation?.resume(returning: outputFileURL) }
+            self.recordingStop = nil
         }
     }
 
-    private func perform(_ action: @escaping @Sendable () throws -> Void) async throws {
+    @MainActor private func perform(_ action: @escaping @Sendable () throws -> Void) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async { do { try action(); continuation.resume() } catch { continuation.resume(throwing: error) } }
         }

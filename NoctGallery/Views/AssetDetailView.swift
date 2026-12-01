@@ -176,9 +176,24 @@ struct AssetDetailView: View {
 }
 
 struct GalleryVideoPlayer: View {
-    @EnvironmentObject private var model: GalleryViewModel
     let asset: PhotoAssetRecord
     var motion = false
+
+    var body: some View {
+        Playback(asset: asset, motion: motion)
+            .id(Request(asset: asset, motion: motion))
+    }
+
+    private struct Request: Hashable {
+        let asset: PhotoAssetRecord
+        let motion: Bool
+    }
+}
+
+private struct Playback: View {
+    @EnvironmentObject private var model: GalleryViewModel
+    let asset: PhotoAssetRecord
+    let motion: Bool
     @State private var player: AVPlayer?
     @State private var lease: URL?
     @State private var error: String?
@@ -189,23 +204,27 @@ struct GalleryVideoPlayer: View {
             else if let error { Text(error).font(.callout).foregroundStyle(.white).padding() }
             else { ProgressView("Loading video…").tint(.white).foregroundStyle(.white) }
         }
-        .task(id: asset.id) {
+        .task {
+            error = nil
             do {
                 let (loaded, url) = try await model.player(for: asset, motion: motion)
                 if Task.isCancelled {
-                    if let url { try? await model.workStore.remove(url) }
+                    if let url { await model.releaseWorkFile(url) }
                     return
                 }
                 player = loaded
                 lease = url
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
         }
         .onDisappear {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
-            if let lease { Task { try? await model.workStore.remove(lease) } }
+            if let lease { Task { await model.releaseWorkFile(lease) } }
             lease = nil
+            error = nil
         }
     }
 }

@@ -17,6 +17,7 @@ final class GalleryLockController: ObservableObject {
     @Published var showsProtectionSettings = false
     private var wantsProtectionSettings = false
     private var generation = UUID()
+    private var authenticatedDuressPlan: UUID?
     private var context: LAContext?
     private let hardware = HardwareSecurityKey(allowedTransports: [.usb])
     private let localKey = LocalSecurityKey(brandImagePNG: UIImage(named: "NoctGalleryBrand")?.pngData())
@@ -53,6 +54,7 @@ final class GalleryLockController: ObservableObject {
 
     func lock() {
         generation = UUID()
+        authenticatedDuressPlan = nil
         context?.invalidate()
         context = nil
         localKey.cancel()
@@ -119,7 +121,9 @@ final class GalleryLockController: ObservableObject {
             case .duress(let plan):
                 // A committed action survives cancellation/backgrounding. No ordinary
                 // PIN or earlier factor can postpone it after the Keychain commit.
+                let authenticatedHere = attempt == generation
                 lock()
+                if authenticatedHere { authenticatedDuressPlan = plan.id }
                 pendingDuress = plan
             case .primary:
                 guard attempt == generation, nextFactor == .pin else { throw GalleryLockError.rejected }
@@ -223,7 +227,11 @@ final class GalleryLockController: ObservableObject {
         pendingDuress = nil
         completed = []
         message = nil
-        if unlock { completed = [.pin]; finishUnlock() }
+        // The plan authorizes recovery across launches. Only a live PIN
+        // attempt that survived the last lock can open the recovered vault.
+        let canUnlock = unlock && authenticatedDuressPlan == plan.id
+        authenticatedDuressPlan = nil
+        if canUnlock { completed = [.pin]; finishUnlock() }
     }
     func reset() async throws {
         lock()

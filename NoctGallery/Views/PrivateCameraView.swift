@@ -3,9 +3,11 @@ import SwiftUI
 
 struct PrivateCameraView: View {
     @EnvironmentObject private var model: GalleryViewModel
+    @EnvironmentObject private var lock: GalleryLockController
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var engine = PrivateCameraEngine()
+    @State private var vaultGeneration: UUID?
     @State private var ready = false
     @State private var kind = GalleryMediaKind.photo
     @State private var sound = true
@@ -64,13 +66,12 @@ struct PrivateCameraView: View {
             .foregroundStyle(.white)
         }
         .task { await start() }
-        .onDisappear {
-            captureTask?.cancel()
-            Task { await engine.stop() }
-        }
+        .onDisappear { stopCamera() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { captureTask?.cancel(); Task { await engine.stop() }; dismiss() }
+            if phase == .background { closeCamera() }
         }
+        .onChange(of: lock.isUnlocked) { _, unlocked in if !unlocked { closeCamera() } }
+        .onChange(of: model.privateUnlocked) { _, unlocked in if !unlocked { closeCamera() } }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
                 CameraMetadataSettingsView()
@@ -83,7 +84,7 @@ struct PrivateCameraView: View {
 
     private var topBar: some View {
         HStack(spacing: 12) {
-            Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }
+            Button { closeCamera() } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }
                 .accessibilityLabel("Close camera")
             VStack(alignment: .leading, spacing: 3) {
                 Text("Private Camera").font(.headline)
@@ -119,7 +120,7 @@ struct PrivateCameraView: View {
                 } else { Color.clear.frame(width: 50, height: 50) }
                 Spacer(minLength: 20)
                 Button {
-                    if recording { Task { await engine.finishRecording() } }
+                    if recording { engine.finishRecording() }
                     else { capture() }
                 } label: {
                     ZStack {
@@ -173,14 +174,41 @@ struct PrivateCameraView: View {
 
     private func adjustCamera() { if ready { Task { try? await engine.adjust(zoom: zoom, exposure: exposure) } } }
 
+    private func stopCamera() {
+        vaultGeneration = nil
+        ready = false
+        captureTask?.cancel()
+        engine.stop()
+    }
+
+    private func closeCamera() {
+        stopCamera()
+        dismiss()
+    }
+
+    private func checkCameraAccess() throws {
+        try Task.checkCancellation()
+        guard vaultGeneration == model.privateGeneration, lock.isUnlocked, model.privateUnlocked,
+              scenePhase != .background else { throw CancellationError() }
+    }
+
     private func start() async {
-        var authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
-            authorized = await AVCaptureDevice.requestAccess(for: .video)
+        vaultGeneration = model.privateGeneration
+        do {
+            try checkCameraAccess()
+            var authorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+            if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                authorized = await AVCaptureDevice.requestAccess(for: .video)
+            }
+            try checkCameraAccess()
+            guard authorized else { throw PrivateCameraEngine.CameraError.permission }
+            try await engine.start()
+            try checkCameraAccess()
+            ready = true
+            await updateControls()
+        } catch {
+            if !(error is CancellationError) { cameraError = error.localizedDescription }
         }
-        guard authorized else { cameraError = PrivateCameraEngine.CameraError.permission.localizedDescription; return }
-        do { try Task.checkCancellation(); try await engine.start(); ready = true; await updateControls() }
-        catch { cameraError = error.localizedDescription }
     }
 
     private var rotation: CGFloat {
@@ -206,31 +234,34 @@ struct PrivateCameraView: View {
                     }
                     countdown = nil
                 }
-                try Task.checkCancellation()
+                try checkCameraAccess()
                 let profile = try model.captureProfile()
                 if kind == .photo {
                     let data = try await engine.photo(rotation: rotation, flash: flash)
-                    try Task.checkCancellation()
+                    try checkCameraAccess()
                     try await model.saveCapture(photo: data, video: nil, profile: profile)
                 } else {
                     if sound {
                         var granted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
                         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { granted = await AVCaptureDevice.requestAccess(for: .audio) }
+                        try checkCameraAccess()
                         guard granted else { throw NSError(domain: "NoctGallery.Camera", code: 1, userInfo: [NSLocalizedDescriptionKey: "Allow microphone access in Settings, or turn off the microphone to record a silent video."]) }
                     }
                     let session = await model.workStore.currentSession()
                     let url = try await model.workStore.allocate(extension: "mov", session: session)
                     rawVideo = url
+                    try checkCameraAccess()
                     recording = true
                     recordingStarted = Date()
                     _ = try await engine.record(to: url, rotation: rotation, audio: sound)
                     recording = false
-                    try Task.checkCancellation()
+                    try checkCameraAccess()
                     try await model.saveCapture(photo: nil, video: url, profile: profile)
                 }
+                try checkCameraAccess()
                 message = "Saved to Private"
             } catch { if !(error is CancellationError) { message = error.localizedDescription } }
-            if let rawVideo { try? await model.workStore.remove(rawVideo) }
+            if let rawVideo { await model.releaseWorkFile(rawVideo) }
             recording = false
             countdown = nil
             busy = false

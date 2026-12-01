@@ -27,7 +27,9 @@ struct GalleryOrganization: Codable, Equatable, Sendable {
     var searchAliasGroups: [GallerySearchAliasGroup]?
     var aiQueryInterpretationEnabled: Bool?
     var recentlyDeletedEnabled: Bool?
+    var smartAlbums: [GallerySmartAlbum]?
 
+    var savedSmartAlbums: [GallerySmartAlbum] { smartAlbums ?? [] }
     var effectiveSearchAliasGroups: [GallerySearchAliasGroup] { searchAliasGroups ?? GalleryVisualSearch.defaultAliasGroups }
     var searchMatcher: GalleryVisualSearch.Matcher {
         searchAliasGroups.map { GalleryVisualSearch.Matcher(groups: $0) } ?? GalleryVisualSearch.defaultMatcher
@@ -35,6 +37,11 @@ struct GalleryOrganization: Codable, Equatable, Sendable {
 
     func validated() throws -> Self {
         if let groups = searchAliasGroups { try GalleryVisualSearch.validateAliasGroups(groups) }
+        if let smartAlbums {
+            guard smartAlbums.count <= GallerySmartAlbum.maximumCount,
+                  Set(smartAlbums.map(\.id)).count == smartAlbums.count else { throw PrivateMediaStore.StoreError.invalidRecord }
+            for album in smartAlbums { _ = try album.validated() }
+        }
         guard version == 1, albums.count <= 200, items.count <= 50_000,
               Set(albums.map(\.id)).count == albums.count,
               albums.allSatisfy({ Self.validName($0.name) }) else { throw PrivateMediaStore.StoreError.invalidRecord }
@@ -62,10 +69,22 @@ struct GalleryOrganization: Codable, Equatable, Sendable {
 
     static func tags(from text: String) throws -> [String] {
         guard text.utf8.count <= 8_192 else { throw PrivateMediaStore.StoreError.invalidRecord }
-        let values = Array(Set(text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty })).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        guard values.count <= 32, values.allSatisfy({ validName($0, maximum: 40) }) else { throw PrivateMediaStore.StoreError.invalidRecord }
-        return values
+        let values = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return try tags(adding: values, to: []).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    static func tags(adding additions: [String], to existing: [String]) throws -> [String] {
+        func key(_ tag: String) -> String { tag.folding(options: .caseInsensitive, locale: nil) }
+        var seen = Set(existing.map(key))
+        var result = existing
+        for tag in additions {
+            guard validName(tag, maximum: 40) else { throw PrivateMediaStore.StoreError.invalidRecord }
+            if seen.insert(key(tag)).inserted {
+                guard result.count < 32 else { throw PrivateMediaStore.StoreError.tooManyTags }
+                result.append(tag)
+            }
+        }
+        return result
     }
 
     func searchText(for id: String) -> String {
@@ -108,6 +127,7 @@ enum GalleryOrganizationEdit: Sendable {
     case addToAlbum(UUID)
     case removeFromAlbum(UUID)
     case tags([String])
+    case addTags([String])
     case description(caption: String, notes: String)
     case photoEdits(GalleryPhotoEdits?)
     case removeVisualTag(String)

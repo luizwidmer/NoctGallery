@@ -64,10 +64,11 @@ struct GalleryPhotoEditorView: View {
                     Button("Save Edits", systemImage: "checkmark") {
                         Task {
                             model.errorMessage = nil
-                            await model.organize([asset.id], edit: .photoEdits(edits.isIdentity ? nil : edits))
-                            if model.errorMessage == nil { dismiss() }
+                            if await model.organize([asset.id], edit: .photoEdits(edits.isIdentity ? nil : edits)) {
+                                dismiss()
+                            }
                         }
-                    }.disabled(model.isOrganizing || preview == nil)
+                    }.disabled(model.isProcessing || model.isOrganizing || preview == nil)
                     if let error = model.errorMessage ?? error { Text(error).foregroundStyle(.red) }
                 }
             }
@@ -80,12 +81,18 @@ struct GalleryPhotoEditorView: View {
                 }
             }
             .task {
-                guard !loaded else { return }
-                let saved = model.organization.items[asset.id]?.photoEdits ?? .init()
-                skipHistory = saved != edits
-                edits = saved; loaded = true; past = []
-                do { original = try await model.shareEditorImage(for: asset, maximumDimension: 2_048) }
-                catch { self.error = error.localizedDescription }
+                if !loaded {
+                    let saved = model.organization.items[asset.id]?.photoEdits ?? .init()
+                    skipHistory = saved != edits
+                    edits = saved
+                    loaded = true
+                }
+                guard original == nil else { return }
+                do {
+                    let image = try await model.shareEditorImage(for: asset, maximumDimension: 2_048)
+                    try Task.checkCancellation()
+                    original = image
+                } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
             }
             .task(id: RenderInput(recipe: renderRecipe, hasOriginal: original != nil)) {
                 guard let cgImage = original?.cgImage else { return }
@@ -196,10 +203,11 @@ struct GalleryNotesView: View {
                     Button("Save") {
                         Task {
                             model.errorMessage = nil
-                            await model.organize([asset.id], edit: .description(caption: caption, notes: notes))
-                            if model.errorMessage == nil { dismiss() }
+                            if await model.organize([asset.id], edit: .description(caption: caption, notes: notes)) {
+                                dismiss()
+                            }
                         }
-                    }.disabled(caption.count > 512 || notes.count > 8_000 || model.isOrganizing)
+                    }.disabled(caption.count > 512 || notes.count > 8_000 || model.isProcessing || model.isOrganizing)
                 }
             }
             .onAppear { caption = model.organization.items[asset.id]?.caption ?? ""; notes = model.organization.items[asset.id]?.notes ?? "" }

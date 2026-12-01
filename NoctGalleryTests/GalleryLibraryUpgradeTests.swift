@@ -15,6 +15,7 @@ final class GalleryLibraryUpgradeTests: XCTestCase {
         XCTAssertEqual(organization.searchText(for: id), "legacy")
         XCTAssertNil(organization.items[id]?.photoEdits)
         XCTAssertNil(organization.textSearchEnabled)
+        XCTAssertTrue(organization.savedSmartAlbums.isEmpty)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(GallerySettingsRecord())) as? [String: Any])
         object.removeValue(forKey: "sharingPresets")
         let settings = try JSONDecoder().decode(GallerySettingsRecord.self, from: JSONSerialization.data(withJSONObject: object)).validated()
@@ -58,6 +59,8 @@ final class GalleryLibraryUpgradeTests: XCTestCase {
         _ = try await store.setVisualTags(id: asset.id, tags: [.init(label: "headphones", confidence: 0.9)], photoEdits: .init(quarterTurns: 1), session: session)
         _ = try await store.editSearchAliases(.save(.init(terms: ["sunglasses", "private shades"])), session: session)
         _ = try await store.setAIQueryInterpretation(enabled: false, session: session)
+        _ = try await store.editSmartAlbums(.save(.init(name: "Private search", rules: .init(query: "private caption")),
+                                                  replacing: false), session: session)
         let before = try await store.contentDigest(id: asset.id, session: session)
         try await store.applyDuress(.init(id: UUID(), action: .retainDecoys, retainedIDs: [asset.id],
             replacementPIN: .init(salt: Data(repeating: 1, count: 32), digest: Data(repeating: 2, count: 32)),
@@ -69,8 +72,97 @@ final class GalleryLibraryUpgradeTests: XCTestCase {
         XCTAssertNil(organization.visualSearchEnabled)
         XCTAssertNil(organization.searchAliasGroups)
         XCTAssertNil(organization.aiQueryInterpretationEnabled)
+        XCTAssertTrue(organization.savedSmartAlbums.isEmpty)
         let after = try await store.contentDigest(id: asset.id, session: store.currentSession())
         XCTAssertEqual(before, after)
+    }
+
+    func testSmartAlbumPersistsEncryptedAndUpdatesWithMembershipAndCalendar() async throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("vault")
+        let store = PrivateMediaStore(root: vault, keys: MemoryPrivateMediaKeys())
+        _ = try await store.unlock()
+        let session = try await store.currentSession()
+        let now = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2026, month: 7, day: 10, hour: 12)))
+        let source = root.appendingPathComponent("sample.png")
+        let pixels = try image()
+        try pixels.write(to: source)
+        let resource = GalleryOriginalResource(url: source, fileExtension: "png", role: .photo, typeIdentifier: UTType.png.identifier)
+        let first = try await store.saveOriginal(resources: [resource], originalKind: nil, creationDate: now,
+            kind: .photo, width: 200, height: 100, duration: 0, thumbnail: pixels, session: session)
+        let second = try await store.saveOriginal(resources: [resource], originalKind: nil, creationDate: now,
+            kind: .photo, width: 200, height: 100, duration: 0, thumbnail: pixels, session: session)
+        let assets = [first, second]
+        let created = try await store.saveAlbum(name: "Trip", session: session)
+        let sourceID = try XCTUnwrap(created.albums.first?.id)
+        let favoriteSet: Set<String> = [first.id, second.id]
+        _ = try await store.organize(ids: favoriteSet, edit: .favorite(true), session: session)
+        _ = try await store.organize(ids: favoriteSet, edit: .tags(["smart-tag-canary", "smart-query-canary"]), session: session)
+        _ = try await store.organize(ids: [first.id], edit: .addToAlbum(sourceID), session: session)
+        let album = GallerySmartAlbum(name: "smart-album-canary", rules: .init(
+            query: "smart-query-canary this month", kind: .photo, format: .ordinary, tag: "smart-tag-canary",
+            favoritesOnly: true, albumID: sourceID, sort: .newest
+        ))
+        let createdSmartAlbum = try await store.editSmartAlbums(.save(album, replacing: false), session: session)
+        XCTAssertEqual(createdSmartAlbum.savedSmartAlbums, [album])
+        let sealed = try Data(contentsOf: vault.appendingPathComponent("organization.sealed"))
+        for canary in [album.name, "smart-tag-canary", "smart-query-canary"] {
+            XCTAssertNil(sealed.range(of: Data(canary.utf8)))
+        }
+
+        func matches(_ organization: GalleryOrganization, now: Date) throws -> Set<String> {
+            let saved = try XCTUnwrap(organization.savedSmartAlbums.first)
+            var index = GallerySearchIndex()
+            index.update(assets: assets, organization: organization)
+            let match = saved.rules.match(in: index, now: now)
+            return Set(assets.filter { saved.rules.includes($0, organization: organization, match: match) }.map(\.id))
+        }
+
+        await store.lock()
+        do {
+            _ = try await store.editSmartAlbums(.delete(album.id), session: session)
+            XCTFail("The previous vault session could edit a Smart Album while locked")
+        } catch PrivateMediaStore.StoreError.locked { }
+        _ = try await store.unlock()
+        let reopened = try await store.organization()
+        XCTAssertEqual(reopened.savedSmartAlbums, [album])
+        XCTAssertEqual(try matches(reopened, now: now), [first.id])
+        let nextMonth = try XCTUnwrap(Calendar.current.date(byAdding: .month, value: 1, to: now))
+        XCTAssertTrue(try matches(reopened, now: nextMonth).isEmpty)
+
+        let newSession = try await store.currentSession()
+        let renamed = try await store.saveAlbum(id: sourceID, name: "Renamed", session: newSession)
+        XCTAssertEqual(try matches(renamed, now: now), [first.id])
+        let updated = try await store.organize(ids: [second.id], edit: .addToAlbum(sourceID), session: newSession)
+        XCTAssertEqual(try matches(updated, now: now), favoriteSet)
+        _ = try await store.setRecentlyDeleted(enabled: true, session: newSession)
+        try await store.remove(ids: [first.id], session: newSession)
+        let withDeleted = try await store.organization()
+        XCTAssertEqual(try matches(withDeleted, now: now), [second.id])
+        try await store.restoreDeleted(ids: [first.id], session: newSession)
+
+        let withoutSource = try await store.deleteAlbum(id: sourceID, session: newSession)
+        XCTAssertTrue(try matches(withoutSource, now: now).isEmpty)
+        var edited = album
+        edited.name = "Renamed Smart Album"
+        edited.rules.albumID = nil
+        let editedValue = try await store.editSmartAlbums(.save(edited, replacing: true), session: newSession)
+        XCTAssertEqual(editedValue.savedSmartAlbums, [edited])
+        XCTAssertEqual(try matches(editedValue, now: now), favoriteSet)
+        let removed = try await store.editSmartAlbums(.delete(album.id), session: newSession)
+        XCTAssertTrue(removed.savedSmartAlbums.isEmpty)
+        let originals = try await store.list()
+        XCTAssertEqual(Set(originals.map(\.id)), favoriteSet)
+    }
+
+    func testSmartAlbumRejectsUnboundedOrEmptyRules() throws {
+        XCTAssertThrowsError(try GallerySmartAlbum(name: "Empty", rules: .init()).validated())
+        XCTAssertThrowsError(try GallerySmartAlbum(name: "Query", rules: .init(query: String(repeating: "a", count: 513))).validated())
+        XCTAssertThrowsError(try GallerySmartAlbum(name: "Duration", rules: .init(minimumDuration: .nan)).validated())
+        let duplicate = GallerySmartAlbum(name: "Photos", rules: .init(kind: .photo))
+        XCTAssertThrowsError(try GalleryOrganization(smartAlbums: [duplicate, duplicate]).validated())
+        let tooMany = (0...GallerySmartAlbum.maximumCount).map { _ in GallerySmartAlbum(name: "Videos", rules: .init(kind: .video)) }
+        XCTAssertThrowsError(try GalleryOrganization(smartAlbums: tooMany).validated())
     }
 
     func testPhotoRecipeChangesGeometryBeforeCoversAndLeavesSourceIntact() throws {

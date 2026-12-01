@@ -1,6 +1,6 @@
 import Foundation
 
-enum GallerySort: String, CaseIterable, Identifiable {
+enum GallerySort: String, Codable, CaseIterable, Identifiable, Sendable {
     case relevance, newest, oldest, recentlyImported, largest, longest
     var id: Self { self }
     var title: String {
@@ -15,7 +15,7 @@ enum GallerySort: String, CaseIterable, Identifiable {
     }
 }
 
-enum GalleryFormatFilter: String, CaseIterable, Identifiable {
+enum GalleryFormatFilter: String, Codable, CaseIterable, Identifiable, Sendable {
     case all, live, raw, ordinary
     var id: Self { self }
     var title: String {

@@ -137,6 +137,7 @@ final class GalleryFeatureStoreTests: XCTestCase {
 
     func testOrganizationBoundsAndStaleSession() async throws {
         XCTAssertEqual(try GalleryOrganization.tags(from: "trip, family, trip"), ["family", "trip"])
+        XCTAssertEqual(Set(try GalleryOrganization.tags(from: " Café, café, CAFÉ, cafe ")), ["Café", "cafe"])
         XCTAssertThrowsError(try GalleryOrganization.tags(from: String(repeating: "x", count: 41)))
         XCTAssertThrowsError(try GalleryOrganization.tags(from: "secret\u{0}"))
         let root = try temporaryRoot()
@@ -149,6 +150,39 @@ final class GalleryFeatureStoreTests: XCTestCase {
         do { _ = try await store.saveAlbum(name: "Late write", session: session); XCTFail() } catch is CancellationError { }
         let result = try await store.organization()
         XCTAssertTrue(result.albums.isEmpty)
+    }
+
+    func testBatchAddTagsPreservesIndividualTagsAndRollsBackOnOverflow() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PrivateMediaStore(root: root.appendingPathComponent("vault"), keys: MemoryPrivateMediaKeys())
+        _ = try await store.unlock()
+        let session = try await store.currentSession()
+        let source = root.appendingPathComponent("photo.jpg")
+        try Data([1, 2, 3]).write(to: source)
+        func savePhoto() async throws -> String {
+            try await store.save(file: source, fileExtension: "jpg", kind: .photo, width: 1, height: 1,
+                                 duration: 0, thumbnail: Data(), profile: nil, session: session).id
+        }
+        let first = try await savePhoto(), second = try await savePhoto()
+        let both: Set<String> = [first, second]
+        _ = try await store.organize(ids: [first], edit: .tags(["Home", "Travel"]), session: session)
+        _ = try await store.organize(ids: [second], edit: .tags(["Work"]), session: session)
+        let edit = GalleryOrganizationEdit.addTags(["travel", "Family", "FAMILY"])
+        let added = try await store.organize(ids: both, edit: edit, session: session)
+        XCTAssertEqual(added.items[first]?.tags, ["Home", "Travel", "Family"])
+        XCTAssertEqual(added.items[second]?.tags, ["Work", "travel", "Family"])
+        let repeated = try await store.organize(ids: both, edit: edit, session: session)
+        XCTAssertEqual(repeated, added)
+
+        let full = (1...32).map { "tag\($0)" }
+        let before = try await store.organize(ids: [first], edit: .tags(full), session: session)
+        do {
+            _ = try await store.organize(ids: both, edit: .addTags(["another"]), session: session)
+            XCTFail("Adding a 33rd tag should fail the whole selection")
+        } catch PrivateMediaStore.StoreError.tooManyTags { }
+        let after = try await store.organization()
+        XCTAssertEqual(after, before)
     }
 
     func testPracticeRunsBothActionsWithReplacementPINAndRejectsWrongPIN() async throws {

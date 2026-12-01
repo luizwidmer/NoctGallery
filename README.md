@@ -58,9 +58,9 @@ Physical builds must provision the main app and `NoctGalleryImport` extension wi
 | Private library | Browse Photos, copy cleaned media, or move supported originals into encrypted storage. |
 | Viewing | Open fullscreen immediately, navigate a filmstrip, and edit/share/inspect from the viewer. Adjustable grid density, date groups and an iPad album sidebar. |
 | Private camera | Capture directly into Gallery, with tap focus, exposure, zoom, grid, flash and photo timer controls. |
-| Deliberate sharing | Move/resize blur areas, undo/redo, zoom, track video blur or add keyframes, trim clips and silence selected audio intervals. Review the encoded copy before sharing. |
+| Deliberate sharing | Use blur or solid covers, track redactions, trim clips and silence audio. Edit each item in a batch and review the encoded copies before sharing. |
 | Smart Search | Off by default. On-device object/scene tags, editable synonyms and local AI interpretation on supported Apple Intelligence devices. Tags and synonyms stay encrypted. |
-| Organization | Encrypted albums, favorites, tags, captions and notes; date/media/format/tag/duration filters and multiple sort orders; batch actions. |
+| Organization | Encrypted albums, favorites, tags, captions and notes. Save frequently used filters and searches as Smart Albums that update with the library. |
 | Photo editing | Crop corner handles, aspect ratios, precise buttons, undo/redo, original comparison and brightness/contrast/saturation. Recipes preserve original bytes. |
 | Import | Preserve supported original files from Files or the encrypted share-sheet inbox, continue after individual failures, cancel pending work and retry failed files from a per-file report. |
 | Recently Deleted | Optional encrypted recovery, off by default, with seven-day retention. Restore or delete permanently; duress/reset bypass recovery. |
@@ -93,7 +93,15 @@ vary dates and time zones, add an optional GPS area, omit camera identity, or
 strip optional metadata entirely. Maps uses an explicit place search; Gallery
 does not request your current location.
 
-**Prepare to Share** lets you draw, move and resize blur areas, zoom the canvas, undo/redo edits, and choose metadata or complete sharing presets. **Detect Sensitive Areas** offers faces, accurate text recognition and QR/barcode detection. Choose all text or a heuristic sensitive-text filter for contact details, numbers and document labels, and balanced or thorough scanning. Review and accept individual suggestions or blur all suggested areas. The editor and exported copy use the same Gaussian blur, applied to selected raster pixels before encoding. Video blur can stay fixed, follow automatic on-device tracking, or interpolate between manually edited keyframes. Trim, full audio removal and selected silent intervals are optional. Blur preserves coarse color and shape; detection and tracking can miss content. Inspect the whole exported copy. The next screen displays the encoded output, its size and metadata, and compares removed/changed fields. Batch sharing handles up to 20 copies, with a 512 MB combined export limit for standard settings or 1 GB when 4K or 60 fps is selected. Size estimates are approximate; actual output is checked during and after encoding. Each item needs its own review for sensitive visible content.
+**Prepare Share** lets you draw or add a rectangular blur or solid black cover, control its position and size, and undo or redo changes. **Auto Redact** uses on-device recognition to place editable covers over faces, likely sensitive text, and QR codes or barcodes. It fits an oval over the padded face area and follows the head tilt when detected and coverage fits in the frame. Text, codes, and documents follow reliable detected corners or use padded rectangles. Enable **Documents** in Detection Options to cover detected pages, or choose **All text** for broader text coverage. Choose **Suggest Areas** to review detections before applying them.
+
+For video, Auto Redact scans the current frame. Choose **Track Face Ovals Through Clip** in the Video section to follow each applied face oval as the face moves, changes size, and tilts within the trim. Gallery can resume a cover after a brief occlusion or a short exit and return through the same edge. The oval clips at the frame edge and disappears while outside it. Gallery retains the existing cover and asks for review when it cannot finish the track. You can adjust covers with manual keyframes, remove an audio track, or silence selected intervals. Blur preserves coarse color and shape. Solid covers replace the selected pixels before encoding. Review the whole encoded copy, especially around crossings, exits, and returns.
+
+A sharing batch supports up to 20 items. Set output and metadata options once and edit redactions, trimming and sound for individual items. The review screen opens the actual encoded copies and shows their size, audio and inspected metadata. Mark each copy reviewed to open the system share sheet for the batch. The combined export limit is 512 MB, or 1 GB with a 4K or 60 fps setting. Actual file sizes are checked during and after encoding.
+
+If face tracking needs review, select a face in the Video section to jump to its reference frame and adjust its oval. In Review Export, choose **Inspect Photo** to zoom and pan across the encoded copy. For a clip, play up to a moment you want to check and choose **Inspect Video**. Step forward or backward one frame at a time, drag the slider to jump ahead, or zoom in on a face.
+
+If the blur slips, tap **Edit This Frame** and move or resize the face oval. **Apply correction to** defaults to **This frame only**. Choose **Follow next 3 frames**, **Follow next 5 frames**, or **Follow next 12 frames** to carry that placement forward as the face moves. Near the end of the clip, Gallery offers the remaining frames. If Gallery loses the match, it reports how far it followed and resumes the previous track on the next frame. Tap **Prepare Preview** to inspect the corrected export.
 
 Photo tagging, AI phrase interpretation and text indexing are **off by default**, including for existing vaults with no saved preference. Smart Search is hidden on devices that do not support Apple Intelligence. On supported devices with Apple Intelligence off or its model not ready, its entry points and AI controls are gray and disabled, with an explanation in Settings. Gallery rechecks availability when returning to the foreground; saved opt-ins cannot bypass it. Background tagging and interpretation stop when support is unavailable.
 
@@ -109,7 +117,13 @@ Saved crop/rotation/straightening and light/color recipes apply to private previ
 
 ### Browsing, search and recovery
 
-Tapping a gallery item opens fullscreen with a neighboring filmstrip and direct favorite, edit, share, information and delete controls. Choose a two-, three- or four-column phone grid (twice that on iPad) and optional month grouping. iPad has an album/tools sidebar. Appearance choices use protected app settings.
+Tapping a gallery item opens fullscreen with a neighboring filmstrip and direct favorite, edit, share, information and delete controls. Choose a two-, three- or four-column phone grid (twice that on iPad) and optional month grouping. iPad has an album/tools sidebar. Filtered views show how many items match. While selecting, use **Deselect Hidden** to keep only the items shown, or retain the full selection across views. Appearance choices use protected app settings.
+
+Tap a fullscreen photo once to hide or show the controls, or double-tap to zoom. Deleting the current item moves to a nearby item in the viewing order. In **Albums & Tags**, **Add** merges tags into each selected item and **Replace** lets you confirm a new set for the entire selection.
+
+After choosing app protection on first launch, you can go directly to the private library, open the private camera, import from Files, or open the Photos tab. Photos and camera access are requested when you choose to use those sources.
+
+Use **Smart Albums** to save a named search or a set of library filters. Matches update as items are added, edited, restored, or deleted. Rules can combine media type, format, tag, favorites, album membership, capture dates, minimum video duration and search text. Smart Albums use the local search index and do not run AI phrase interpretation. Their names and rules stay inside the encrypted vault.
 
 Search ranks saved textual matches before recognized objects and inferred subjects, and shows the reason for each match. Explicit English scopes use actual stored metadata: `photos coffee last month`, `type:video bicycle in 2025`, or `album:"Weekend Away"`. Date ranges have an exclusive end and respect the local calendar; album scopes require real membership. The subject alone is sent to the optional local interpreter. A transient incremental search index avoids repeated normalization; lock drops it. Private thumbnails use a 24 MiB/128-item memory cache, discarded on recipe changes, memory warnings and lock.
 
@@ -149,7 +163,7 @@ The private gallery is on-device storage, excluded from backup. Gallery has no s
 
 A private camera still uses Apple's camera hardware, permission system and capture indicators. It bypasses the Photos save workflow, not iOS security. A clean conversion changes encoding and may reduce resolution, frame rate, dynamic range and audio channels; it is not an archival copy of the original. Shared copies of Live Photos/RAW items are rendered stills; their original components remain in the vault. RAW editing, depth, spatial video, subtitles and additional audio tracks are not preserved in clean exports.
 
-PhotoKit may download iCloud-backed media. Maps and place search contact Apple. StoreKit handles optional tips and review prompts. Gallery has no developer-operated upload service, analytics or advertising. Sharing gives the selected destination a decrypted file. Temporary media is protected, excluded from backup, and cleared after use, on lock and at launch.
+PhotoKit may download iCloud-backed media. Maps and place search contact Apple. The review button in Settings opens the App Store. Gallery has no developer-operated upload service, analytics or advertising. Sharing gives the selected destination a decrypted file. Temporary media is protected, excluded from backup, and cleared after use, on lock and at launch.
 
 Decoy metadata is optional synthetic data based on documented equipment. It is not a camera's authentic signature or evidence of origin. Pixels, sound, recognizable scenes, generated-value patterns and external copies can still identify media. Duress actions only affect Gallery's storage; they cannot revoke shared copies or erase Apple Photos originals. Read [SECURITY.md](SECURITY.md) for the full boundary.
 
@@ -157,6 +171,7 @@ Decoy metadata is optional synthetic data based on documented equipment. It is n
 
 | Read | For |
 | --- | --- |
+| [1.0 release candidate](Docs/Release-1.0.0.md) | First use, Smart Albums, batch sharing and solid covers |
 | [0.6.0 implementation and validation](Docs/Release-0.6.0.md) | Fullscreen, recovery, search, editing, import and quality changes |
 | [Metadata and format guide](Docs/MediaMetadata.md) | Formats, presets, and conversion tradeoffs |
 | [Security model](SECURITY.md) | Storage, authentication, and reporting |
@@ -165,7 +180,7 @@ Decoy metadata is optional synthetic data based on documented equipment. It is n
 | [Library tools verification](Docs/Validation-2026-10-06-LibraryTools.md) | Earlier library feature tests and rendered screens |
 | [Earlier verification record](Docs/Validation-2026-09-17.md) | Earlier tests and physical-device limits |
 | [0.2.0 release notes](Docs/Release-0.2.0.md) | Build evidence and release preparation |
-| [Privacy policy](Docs/PrivacyPolicy-2026-10-09.md) | Published policy for local storage, optional on-device AI, analysis and sharing |
+| [Privacy policy](Docs/PrivacyPolicy-2026-10-17.md) | Published policy for local storage, optional on-device AI, analysis and sharing |
 
 <a id="contributing-and-security"></a>
 

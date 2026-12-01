@@ -16,6 +16,7 @@ struct PreparedGalleryMedia: Sendable {
     var originalKind: GalleryOriginalKind?
     var originalCreationDate: Date?
     var sourceMetadata: [GalleryMetadataField] = []
+    var frameTimeline: GalleryVideoFrameTimeline?
     var allURLs: [URL] { resources.isEmpty ? [url] : resources.map(\.url) }
 }
 
@@ -62,8 +63,10 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     private var searchInterpretationTask: Task<GallerySearchQueryPlan, Error>?
     private var searchInterpretationOperation = UUID()
     private var similarityTask: Task<[GalleryDuplicateGroup], Error>?
-    private var trackingTask: Task<[GalleryCoverKeyframe], Error>?
+    private var trackingTask: Task<[UUID: [GalleryCoverKeyframe]], Error>?
+    private var trackingOperation = UUID()
     private var timelineTask: Task<GalleryTimelineData, Error>?
+    private var timelineOperation = UUID()
     private var detectionTask: Task<[GalleryRedaction], Error>?
     private var detectionOperation = UUID()
     private var inboxPreparation: Task<Int, Error>?
@@ -118,6 +121,9 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     private var observesLibraryChanges = false
     private var shareExportLifecycle = ShareExportLifecycle()
     private var activeShareOperation: UUID?
+    private var lastReviewCleanup = UUID()
+    private var needsWorkCleanup = false
+    @Published private var clearingTemporaryExports = false
     private let privateThumbnailCache = NSCache<NSString, UIImage>()
     private var privateAssetIDs: Set<String> = []
 
@@ -235,7 +241,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     }
 
     var canReadLibrary: Bool { photosConnected && (authorizationStatus == .authorized || authorizationStatus == .limited) }
-    var isProcessing: Bool { exportingAssetID != nil }
+    var isProcessing: Bool { exportingAssetID != nil || clearingTemporaryExports }
     var selectedPreset: DecoyPreset? { presets.first { $0.id.uuidString == selectedPresetID } }
 
     func savePreset(name: String, profile: SyntheticMetadataProfile) {
@@ -272,21 +278,18 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         if settingsRecord.resetPending { await purgeAndReset(); return }
         started = true
         let generation = operationGeneration
-        do {
-            try GalleryDuressPractice.removeAbandonedSamples()
-            try await privateStore.resumeResetIfNeeded()
-            try await workStore.reset()
-            try await exportStore.purgeAll()
-            guard generation == operationGeneration else { return }
-            hasTemporaryShareFiles = false
-        } catch {
-            guard generation == operationGeneration else { return }
-            hasTemporaryShareFiles = true
-            errorMessage = "Local cleanup could not finish. Retry cleanup or reset in Settings."
+        let practiceCleared = (try? GalleryDuressPractice.removeAbandonedSamples()) != nil
+        let vaultReady = (try? await privateStore.resumeResetIfNeeded()) != nil
+        guard generation == operationGeneration else { return }
+        let temporaryFilesCleared = await cleanTemporaryMedia(endWorkSession: true)
+        guard generation == operationGeneration else { return }
+        if !practiceCleared || !vaultReady {
+            errorMessage = "Local cleanup could not finish. Reopen Gallery to retry."
+        } else if !temporaryFilesCleared {
+            errorMessage = Self.temporaryCleanupError
         }
-        authorizationStatus = library.authorizationStatus
         await refreshInbox()
-        if canReadLibrary { beginObservingLibraryChangesIfNeeded(); reload() }
+        reload()
     }
 
     func requestAccess() async {
@@ -294,15 +297,23 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         let generation = operationGeneration
         let status = await library.requestAuthorization()
         guard generation == operationGeneration else { return }
-        authorizationStatus = status
         photosConnected = status == .authorized || status == .limited
-        if canReadLibrary { beginObservingLibraryChangesIfNeeded(); reload() }
+        reload()
+    }
+
+    func refreshPhotosAuthorization() {
+        if authorizationStatus != library.authorizationStatus { reload() }
     }
 
     func reload() {
-        guard !isResetting, started else { return }
-        authorizationStatus = library.authorizationStatus
-        guard canReadLibrary else { assets = []; return }
+        guard started, !isResetting, !resetNeedsRetry, settingsLoadError == nil, lock.pendingDuress == nil else { return }
+        let status = library.authorizationStatus
+        if authorizationStatus != status { authorizationStatus = status }
+        guard canReadLibrary, lock.isUnlocked, lockCleanup == nil else {
+            if !assets.isEmpty { assets = [] }
+            return
+        }
+        beginObservingLibraryChangesIfNeeded()
         isLoading = true
         assets = library.fetchAssets()
         isLoading = false
@@ -319,16 +330,18 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         let generation = operationGeneration
         do {
             let items = try await privateStore.unlock()
+            let deleted = try await privateStore.recentlyDeleted()
             let organization = try await privateStore.organization()
             guard generation == operationGeneration, lock.isUnlocked else { await privateStore.lock(); return false }
             privateAssets = items
             self.organization = organization
-            recentlyDeletedItems = try await privateStore.recentlyDeleted()
+            recentlyDeletedItems = deleted
             privateUnlocked = true
             privateGeneration = UUID()
             scheduleVisualIndex()
             await refreshStorage()
-            if canReadLibrary { reload() }
+            guard generation == operationGeneration, privateUnlocked, lock.isUnlocked else { return false }
+            reload()
             return true
         } catch {
             await privateStore.lock()
@@ -372,7 +385,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         processingMessage = nil
         finishShare()
         library.clearCachedImages()
-        let cleanup = Task { [privateStore, workStore, exportStore] in
+        let cleanup = Task { [privateStore] in
             await privateStore.lock()
             // Wait for workers to release their media before removing scratch data.
             _ = try? await activeConversion?.value
@@ -389,11 +402,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             visualTagTask = nil
             detectionTask = nil
             searchInterpretationTask = nil
-            do {
-                try await workStore.reset()
-                try await exportStore.reset()
-                hasTemporaryShareFiles = false
-            } catch { errorMessage = "Temporary media could not be removed. Retry cleanup in Settings." }
+            if !(await cleanTemporaryMedia(endWorkSession: true)) { errorMessage = Self.temporaryCleanupError }
         }
         lockCleanup = cleanup
         await cleanup.value
@@ -435,6 +444,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             settingsLoadError = nil
             if let domain = preferencesDomain { defaults.removePersistentDomain(forName: domain) }
             try await lock.finishDuress(plan, unlock: UIApplication.shared.applicationState == .active)
+            needsWorkCleanup = false
             hasTemporaryShareFiles = false
             errorMessage = nil
             started = false
@@ -446,7 +456,14 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     }
 
     func thumbnail(for asset: PhotoAssetRecord, targetSize: CGSize) async -> UIImage? {
-        if asset.source == .photos { return try? await library.thumbnail(for: asset, targetSize: targetSize) }
+        guard lock.isUnlocked, !Task.isCancelled else { return nil }
+        if asset.source == .photos {
+            guard canReadLibrary else { return nil }
+            let session = operationGeneration
+            let image = try? await library.thumbnail(for: asset, targetSize: targetSize)
+            guard session == operationGeneration, lock.isUnlocked, canReadLibrary, !Task.isCancelled else { return nil }
+            return image
+        }
         guard privateUnlocked, privateAssetIDs.contains(asset.id) else { return nil }
         let generation = privateGeneration
         let recipe = organization.items[asset.id]?.photoEdits
@@ -454,7 +471,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         let cacheKey = (asset.id + (max(targetSize.width, targetSize.height) > 600 ? ":large:" : ":grid:") + recipeKey) as NSString
         if let image = privateThumbnailCache.object(forKey: cacheKey) { return image }
         func cache(_ image: UIImage) -> UIImage? {
-            guard generation == privateGeneration, privateUnlocked, privateAssetIDs.contains(asset.id),
+            guard generation == privateGeneration, lock.isUnlocked, privateUnlocked, !Task.isCancelled, privateAssetIDs.contains(asset.id),
                   organization.items[asset.id]?.photoEdits == recipe else { return nil }
             privateThumbnailCache.setObject(image, forKey: cacheKey, cost: (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0))
             return image
@@ -468,7 +485,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceThumbnailMaxPixelSize: 2_000
                 ] as CFDictionary) }
-                try await workStore.remove(url)
+                await releaseWorkFile(url)
                 guard generation == privateGeneration, let image else { return nil }
                 let rendered = try await Task.detached { try recipe?.apply(to: image) ?? image }.value
                 guard generation == privateGeneration else { return nil }
@@ -483,32 +500,52 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     }
 
     func player(for asset: PhotoAssetRecord, motion: Bool = false) async throws -> (AVPlayer, URL?) {
-        if asset.source == .photos { return (AVPlayer(playerItem: AVPlayerItem(asset: try await library.videoAsset(for: asset))), nil) }
+        guard lock.isUnlocked else { throw PrivateMediaStore.StoreError.locked }
+        try Task.checkCancellation()
+        let session = operationGeneration
+        if asset.source == .photos {
+            guard canReadLibrary else { throw PrivateMediaStore.StoreError.locked }
+            let video = try await library.videoAsset(for: asset)
+            guard session == operationGeneration, lock.isUnlocked, canReadLibrary, !Task.isCancelled else { throw CancellationError() }
+            return (AVPlayer(playerItem: AVPlayerItem(asset: video)), nil)
+        }
         let url = try await privateSourceURL(asset, role: motion ? .pairedVideo : nil)
-        guard privateUnlocked else { try? await workStore.remove(url); throw CancellationError() }
-        return (AVPlayer(url: url), url)
+        do {
+            guard session == operationGeneration, lock.isUnlocked, privateUnlocked, privateAssetIDs.contains(asset.id),
+                  !Task.isCancelled else { throw CancellationError() }
+            return (AVPlayer(playerItem: AVPlayerItem(asset: try GalleryLocalMovie.asset(at: url))), url)
+        } catch {
+            await releaseWorkFile(url)
+            throw error
+        }
     }
 
     func timeline(for asset: PhotoAssetRecord) async throws -> GalleryTimelineData {
         guard privateUnlocked, lock.isUnlocked else { throw PrivateMediaStore.StoreError.locked }
         let generation = operationGeneration
+        let operation = UUID()
+        timelineTask?.cancel()
+        timelineOperation = operation
+        defer { if timelineOperation == operation { timelineTask = nil } }
         var source: URL?
         do {
             let video: AVAsset
-            if asset.source == .privateLibrary { source = try await privateSourceURL(asset); video = AVURLAsset(url: source!) }
+            if asset.source == .privateLibrary { source = try await privateSourceURL(asset); video = try GalleryLocalMovie.asset(at: source!) }
             else { video = try await library.videoAsset(for: asset) }
+            try Task.checkCancellation()
+            guard timelineOperation == operation, generation == operationGeneration, privateUnlocked else { throw CancellationError() }
             let worker = Task.detached(priority: .utility) { try await GalleryTimelineAnalysis.load(video) }
             timelineTask = worker
             let result = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
-            if let source { try await workStore.remove(source) }
-            guard generation == operationGeneration, privateUnlocked, !Task.isCancelled else { throw CancellationError() }
-            timelineTask = nil
+            if let source { await releaseWorkFile(source) }
+            guard timelineOperation == operation, generation == operationGeneration, privateUnlocked, !Task.isCancelled else { throw CancellationError() }
             return result
-        } catch { timelineTask = nil; if let source { try? await workStore.remove(source) }; throw error }
+        } catch { if let source { await releaseWorkFile(source) }; throw error }
     }
 
     private func privateSourceURL(_ asset: PhotoAssetRecord, role: GalleryResourceRole? = nil) async throws -> URL {
-        guard privateUnlocked else { throw PrivateMediaStore.StoreError.locked }
+        guard privateUnlocked, lock.isUnlocked else { throw PrivateMediaStore.StoreError.locked }
+        try Task.checkCancellation()
         let privateSession = try await privateStore.currentSession()
         let workSession = await workStore.currentSession()
         let resources = try await privateStore.resources(id: asset.id)
@@ -521,10 +558,6 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
 
     private func process(asset: PhotoAssetRecord, configuration: ImageSanitizer.Configuration,
                          profile: SyntheticMetadataProfile?, edits: GalleryShareEdits = .init()) async throws -> PreparedGalleryMedia {
-        var edits = edits
-        if asset.source == .privateLibrary, asset.kind == .photo, edits.photoEdits == nil {
-            edits.photoEdits = organization.items[asset.id]?.photoEdits
-        }
         var source: URL?
         do {
             if asset.source == .privateLibrary { source = try await privateSourceURL(asset) }
@@ -537,13 +570,13 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
                 result = try await processPhoto(data, configuration: configuration, profile: profile, session: session, edits: edits)
             } else {
                 let video: AVAsset
-                if let source { video = AVURLAsset(url: source) }
+                if let source { video = try GalleryLocalMovie.asset(at: source) }
                 else { video = try await library.videoAsset(for: asset) }
                 result = try await processVideo(video, profile: profile, session: session, edits: edits)
             }
-            if let source { try await workStore.remove(source) }
+            if let source { await releaseWorkFile(source) }
             return result
-        } catch { if let source { try? await workStore.remove(source) }; throw error }
+        } catch { if let source { await releaseWorkFile(source) }; throw error }
     }
 
     private func processPhoto(_ data: Data, configuration: ImageSanitizer.Configuration,
@@ -565,7 +598,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             } catch { try? await store.remove(url); throw error }
         }
         conversion = task
-        return try await task.value
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
     private func processVideo(_ asset: AVAsset, profile: SyntheticMetadataProfile?, session: UUID, edits: GalleryShareEdits = .init()) async throws -> PreparedGalleryMedia {
@@ -577,11 +610,12 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
                 let video = try await VideoSanitizer.sanitize(asset: asset, to: url, profile: profile, edits: edits)
                 let thumbnail = try await VideoSanitizer.thumbnail(url: url)
                 return PreparedGalleryMedia(url: url, fileExtension: "mov", kind: .video,
-                    width: video.pixelWidth, height: video.pixelHeight, duration: video.duration, thumbnail: thumbnail, sourceMetadata: sourceMetadata)
+                    width: video.pixelWidth, height: video.pixelHeight, duration: video.duration, thumbnail: thumbnail,
+                    sourceMetadata: sourceMetadata, frameTimeline: video.frameTimeline)
             } catch { try? await store.remove(url); throw error }
         }
         conversion = task
-        return try await task.value
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
     func prepareShare(asset: PhotoAssetRecord, configuration: ImageSanitizer.Configuration,
@@ -597,10 +631,16 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     }
 
     func prepareShares(assets: [PhotoAssetRecord], configuration: ImageSanitizer.Configuration,
-                       profile: SyntheticMetadataProfile?, edits: GalleryShareEdits = .init()) async {
-        guard lock.isUnlocked, !isResetting, !isProcessing, !assets.isEmpty, assets.count <= 20 else { return }
-        // Spatial edits belong to a single source, never silently copied to other items.
-        guard assets.count == 1 || !edits.hasSpatialOrTimedEdits else { errorMessage = "Open one item to edit its content."; return }
+                       profile: SyntheticMetadataProfile?, edits: GalleryShareEdits = .init(),
+                       itemEdits: [String: GalleryShareEdits] = [:], requestID: UUID? = nil) async {
+        guard lock.isUnlocked, !isResetting, !isProcessing, sharePayload == nil,
+              !assets.isEmpty, assets.count <= 20, requestID.map({ $0 == shareRequest?.id }) != false else { return }
+        // Batch defaults can set output quality or mute audio. Spatial and timed edits belong to one source.
+        guard itemEdits.count <= assets.count, (assets.count == 1 || !edits.hasSpatialOrTimedEdits),
+              Set(itemEdits.keys).isSubset(of: Set(assets.map(\.id))) else {
+            errorMessage = "The share edits do not match the selected items."
+            return
+        }
         let generation = operationGeneration
         let operation = UUID()
         activeShareOperation = operation
@@ -610,16 +650,26 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             if generation == operationGeneration { exportingAssetID = nil; processingMessage = nil; conversion = nil }
         }
         let exportSession = await exportStore.currentSession()
+        let exportLimit = edits.videoMaximumEdge > 1_920 || edits.videoMaximumFrameRate > 30 ? PrivateMediaStore.maximumBytes : 512 * 1_024 * 1_024
         var prepared: PreparedGalleryMedia?
         var exports: [URL] = []
+        var itemNumber = 1
         do {
             var reviewed: [GalleryReviewedExport] = []
             var total = 0
             for (index, asset) in assets.enumerated() {
                 try Task.checkCancellation()
                 guard generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
-                processingMessage = assets.count == 1 ? "Preparing your preview…" : "Preparing \(index + 1) of \(assets.count)…"
-                let media = try await process(asset: asset, configuration: configuration, profile: profile, edits: edits)
+                itemNumber = index + 1
+                processingMessage = assets.count == 1 ? "Preparing your preview…" : "Preparing \(itemNumber) of \(assets.count)…"
+                var sourceEdits = itemEdits[asset.id] ?? edits
+                sourceEdits.videoMaximumEdge = edits.videoMaximumEdge
+                sourceEdits.videoMaximumFrameRate = edits.videoMaximumFrameRate
+                sourceEdits.removeAudio = sourceEdits.removeAudio || edits.removeAudio
+                if asset.source == .privateLibrary, asset.kind == .photo, sourceEdits.photoEdits == nil {
+                    sourceEdits.photoEdits = organization.items[asset.id]?.photoEdits
+                }
+                let media = try await process(asset: asset, configuration: configuration, profile: profile, edits: sourceEdits)
                 prepared = media
                 guard generation == operationGeneration else { throw CancellationError() }
                 let url: URL
@@ -631,60 +681,74 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
                     url = try await exportStore.write(image, session: exportSession)
                 }
                 exports.append(url)
-                try? await workStore.remove(media.url)
+                await releaseWorkFile(media.url)
                 prepared = nil
                 let inspection = try await GalleryExportInspection.inspect(url: url, kind: media.kind)
-                let exportLimit = edits.videoMaximumEdge > 1_920 || edits.videoMaximumFrameRate > 30 ? PrivateMediaStore.maximumBytes : 512 * 1_024 * 1_024
                 guard inspection.byteCount <= exportLimit - total else { throw PrivateMediaStore.StoreError.mediaTooLarge }
                 total += inspection.byteCount
-                reviewed.append(.init(url: url, kind: media.kind, inspection: inspection, originalMetadata: media.sourceMetadata))
+                reviewed.append(.init(sourceID: asset.id, url: url, kind: media.kind,
+                                      inspection: inspection, originalMetadata: media.sourceMetadata, frameTimeline: media.frameTimeline))
             }
+            try Task.checkCancellation()
             guard generation == operationGeneration, lock.isUnlocked, let first = reviewed.first else { throw CancellationError() }
             hasTemporaryShareFiles = true
             shareExportLifecycle.present(exports)
             sharePayload = SharePayload(url: first.url, syntheticProfile: profile, items: reviewed)
         } catch {
-            if let prepared { try? await workStore.remove(prepared.url) }
-            for url in exports { try? await exportStore.remove(url) }
-            if generation == operationGeneration, !(error is CancellationError) { errorMessage = error.localizedDescription }
+            if let prepared { await releaseWorkFile(prepared.url) }
+            let removed = await discardReviewFiles(exports)
+            if generation == operationGeneration, !(error is CancellationError) {
+                let issue = assets.count == 1 ? error.localizedDescription : "Item \(itemNumber): \(error.localizedDescription)"
+                errorMessage = removed ? issue : "\(issue) \(Self.reviewCleanupError)"
+            }
         }
     }
 
-    func shareEditorImage(for asset: PhotoAssetRecord, time: Double = 0, photoEdits: GalleryPhotoEdits? = nil, maximumDimension: Int = 1_600) async throws -> UIImage {
+    func shareEditorImage(for asset: PhotoAssetRecord, time: Double = 0, photoEdits: GalleryPhotoEdits? = nil,
+                          maximumDimension: Int = 1_600, exactVideoTime: CMTime? = nil) async throws -> UIImage {
         guard lock.isUnlocked else { throw PrivateMediaStore.StoreError.locked }
         let generation = operationGeneration
         var source: URL?
         do {
+            try Task.checkCancellation()
             if asset.source == .privateLibrary { source = try await privateSourceURL(asset) }
+            try Task.checkCancellation()
             let image: UIImage
             if asset.kind == .photo {
                 let data: Data
                 if let source { data = try boundedPhotoData(source) } else { data = try await library.originalData(for: asset) }
-                let preview = try await Task.detached(priority: .userInitiated) {
+                let worker = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
                     var config = ImageSanitizer.Configuration()
                     config.maximumOutputDimension = min(4_096, max(512, maximumDimension)); config.outputFormat = .jpeg
                     return try ImageSanitizer().sanitize(data, configuration: config, edits: .init(photoEdits: photoEdits)).data
-                }.value
+                }
+                let preview = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
                 guard let decoded = UIImage(data: preview) else { throw ImageSanitizer.SanitizationError.decodeFailed }
                 image = decoded
             } else {
                 let video: AVAsset
-                if let source { video = AVURLAsset(url: source) } else { video = try await library.videoAsset(for: asset) }
-                let generator = AVAssetImageGenerator(asset: video)
-                generator.appliesPreferredTrackTransform = true
-                generator.maximumSize = CGSize(width: 1_600, height: 1_600)
-                generator.requestedTimeToleranceBefore = .zero
-                generator.requestedTimeToleranceAfter = .zero
-                guard time.isFinite, (0...600).contains(time) else { throw VideoSanitizer.VideoError.unsupported }
-                let requested = CMTime(value: Int64((time * 600_000).rounded(.up)), timescale: 600_000)
-                let result = try await generator.image(at: requested)
-                image = UIImage(cgImage: result.image)
+                if let source { video = try GalleryLocalMovie.asset(at: source) } else { video = try await library.videoAsset(for: asset) }
+                if let exactVideoTime {
+                    let frame = try await VideoSanitizer.sourceFrame(for: video, at: exactVideoTime, maximumDimension: maximumDimension)
+                    image = UIImage(cgImage: frame)
+                } else {
+                    let generator = AVAssetImageGenerator(asset: video)
+                    generator.appliesPreferredTrackTransform = true
+                    generator.maximumSize = CGSize(width: 1_600, height: 1_600)
+                    generator.requestedTimeToleranceBefore = .zero
+                    generator.requestedTimeToleranceAfter = .zero
+                    guard time.isFinite, (0...600).contains(time) else { throw VideoSanitizer.VideoError.unsupported }
+                    let requested = CMTime(value: Int64((time * 600_000).rounded(.up)), timescale: 600_000)
+                    let result = try await generator.image(at: requested)
+                    image = UIImage(cgImage: result.image)
+                }
             }
-            if let source { try await workStore.remove(source) }
+            if let source { await releaseWorkFile(source) }
             try Task.checkCancellation()
             guard generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
             return image
-        } catch { if let source { try? await workStore.remove(source) }; throw error }
+        } catch { if let source { await releaseWorkFile(source) }; throw error }
     }
 
     @discardableResult
@@ -713,8 +777,8 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
                 let updated = try await privateStore.list()
                 let updatedOrganization = try await privateStore.organization()
                 if generation == operationGeneration { privateAssets = updated; organization = updatedOrganization }
-            } catch { try? await workStore.remove(media.url); throw error }
-            try await workStore.remove(media.url)
+            } catch { await releaseWorkFile(media.url); throw error }
+            await releaseWorkFile(media.url)
             return true
         } catch {
             if generation == operationGeneration, !(error is CancellationError) { errorMessage = error.localizedDescription }
@@ -754,7 +818,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
                 self.processingMessage = "Confirm removal in Photos…"
                 try await self.library.deleteOriginal(asset)
             })
-            for url in media.allURLs { try? await workStore.remove(url) }
+            for url in media.allURLs { await releaseWorkFile(url) }
             let updated = try await privateStore.list()
             if generation == operationGeneration {
                 privateAssets = updated
@@ -771,31 +835,41 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             }
             return result
         } catch {
-            for url in sources { try? await workStore.remove(url) }
+            for url in sources { await releaseWorkFile(url) }
             if generation == operationGeneration, !(error is CancellationError) { errorMessage = error.localizedDescription }
             return nil
         }
     }
 
     func saveCapture(photo: Data?, video: URL?, profile: SyntheticMetadataProfile?) async throws {
-        guard privateUnlocked, !isProcessing, !isResetting else { throw PrivateMediaStore.StoreError.locked }
+        guard privateUnlocked, lock.isUnlocked, !isProcessing, !isResetting else { throw PrivateMediaStore.StoreError.locked }
+        try Task.checkCancellation()
         let generation = operationGeneration
-        let session = try await privateStore.currentSession()
-        let workSession = await workStore.currentSession()
         exportingAssetID = "camera"
         processingMessage = "Saving to your private gallery…"
         defer { if generation == operationGeneration { exportingAssetID = nil; processingMessage = nil; conversion = nil } }
+        let session = try await privateStore.currentSession()
+        let workSession = await workStore.currentSession()
+        try Task.checkCancellation()
+        guard generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
         let media: PreparedGalleryMedia
         if let photo { media = try await processPhoto(photo, configuration: ImageSanitizer.Configuration(), profile: profile, session: workSession) }
-        else if let video { media = try await processVideo(AVURLAsset(url: video), profile: profile, session: workSession) }
+        else if let video { media = try await processVideo(GalleryLocalMovie.asset(at: video), profile: profile, session: workSession) }
         else { throw PrivateCameraEngine.CameraError.captureFailed }
         do {
-            guard generation == operationGeneration else { throw CancellationError() }
-            _ = try await keep(media, profile: profile, session: session)
-            let updated = try await privateStore.list()
-            if generation == operationGeneration { privateAssets = updated }
-            try await workStore.remove(media.url)
-        } catch { try? await workStore.remove(media.url); throw error }
+            try Task.checkCancellation()
+            guard generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
+            let saved = try await keep(media, profile: profile, session: session)
+            if generation == operationGeneration, lock.isUnlocked, !privateAssetIDs.contains(saved.id) {
+                let date = saved.creationDate ?? .distantPast
+                let position = privateAssets.firstIndex { ($0.creationDate ?? .distantPast) < date } ?? privateAssets.endIndex
+                privateAssets.insert(saved, at: position)
+            }
+        } catch {
+            await releaseWorkFile(media.url)
+            throw error
+        }
+        await releaseWorkFile(media.url)
     }
 
     private func keep(_ media: PreparedGalleryMedia, profile: SyntheticMetadataProfile?, session: UUID) async throws -> PhotoAssetRecord {
@@ -814,16 +888,23 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         await deletePrivateItems([asset.id])
     }
 
-    func organize(_ ids: Set<String>, edit: GalleryOrganizationEdit) async {
-        guard privateUnlocked, !isResetting, !isProcessing, !isOrganizing else { return }
-        let generation = operationGeneration
+    @discardableResult
+    func organize(_ ids: Set<String>, edit: GalleryOrganizationEdit) async -> Bool {
+        guard privateUnlocked, lock.isUnlocked, !isResetting, !isProcessing, !isOrganizing else { return false }
+        let generation = privateGeneration
         isOrganizing = true
-        defer { isOrganizing = false }
+        defer { if generation == privateGeneration { isOrganizing = false } }
         do {
             let session = try await privateStore.currentSession()
+            guard generation == privateGeneration, lock.isUnlocked else { return false }
             let value = try await privateStore.organize(ids: ids, edit: edit, session: session)
-            if generation == operationGeneration { organization = value }
-        } catch { if generation == operationGeneration { errorMessage = error.localizedDescription } }
+            guard generation == privateGeneration, lock.isUnlocked else { return false }
+            organization = value
+            return true
+        } catch {
+            if generation == privateGeneration, lock.isUnlocked { errorMessage = error.localizedDescription }
+            return false
+        }
     }
 
     func saveAlbum(id: UUID? = nil, name: String) async {
@@ -848,6 +929,18 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             let value = try await privateStore.deleteAlbum(id: id, session: session)
             if generation == operationGeneration { organization = value }
         } catch { if generation == operationGeneration { errorMessage = error.localizedDescription } }
+    }
+
+    func editSmartAlbums(_ change: GallerySmartAlbumChange) async throws {
+        guard privateUnlocked, !isResetting, !isProcessing, !isOrganizing else { throw CancellationError() }
+        let generation = operationGeneration
+        isOrganizing = true
+        defer { if generation == operationGeneration { isOrganizing = false } }
+        let session = try await privateStore.currentSession()
+        guard generation == operationGeneration, privateUnlocked else { throw CancellationError() }
+        let value = try await privateStore.editSmartAlbums(change, session: session)
+        guard generation == operationGeneration, privateUnlocked else { throw CancellationError() }
+        organization = value
     }
 
     func deletePrivateItems(_ ids: Set<String>) async {
@@ -889,11 +982,11 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
     }
 
     func deletedThumbnail(for item: GalleryDeletedItem) async -> UIImage? {
-        guard privateUnlocked else { return nil }
+        guard privateUnlocked, lock.isUnlocked, !Task.isCancelled else { return nil }
         let generation = privateGeneration
         do {
             let data = try await privateStore.deletedThumbnail(id: item.id, session: privateStore.currentSession())
-            guard generation == privateGeneration, privateUnlocked,
+            guard generation == privateGeneration, privateUnlocked, lock.isUnlocked, !Task.isCancelled,
                   recentlyDeletedItems.contains(where: { $0.id == item.id }) else { return nil }
             guard let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -961,6 +1054,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             try await lock.reset()
             try await exportStore.reset()
             try await workStore.reset()
+            needsWorkCleanup = false
             hasTemporaryShareFiles = false
             presets = []
             sharingPresets = []
@@ -1120,33 +1214,68 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             // duplicate a successfully imported file.
             let verified = saved!
             saved = nil
-            try? await workStore.remove(scratch)
+            await releaseWorkFile(scratch)
             if generation == operationGeneration, privateUnlocked { privateAssets.append(verified) }
         } catch {
             if let saved { try? await privateStore.delete(id: saved.id, session: session) }
-            try? await workStore.remove(scratch)
+            await releaseWorkFile(scratch)
             throw error
         }
     }
 
     func trackCover(for asset: PhotoAssetRecord, cover: GalleryRedaction, start: Double, end: Double) async throws -> [GalleryCoverKeyframe] {
+        let tracks = try await trackCovers(for: asset) { video in
+            [cover.id: try await GalleryVideoTracking.track(asset: video, cover: cover, start: start, end: end)]
+        }
+        guard let frames = tracks[cover.id] else { throw GalleryVideoTracking.TrackingError.lost }
+        return frames
+    }
+
+    func trackFaceOvals(for asset: PhotoAssetRecord, covers: [GalleryRedaction], start: Double, end: Double) async throws -> [UUID: [GalleryCoverKeyframe]] {
+        try await trackCovers(for: asset) { video in
+            try await GalleryVideoTracking.trackFaces(asset: video, covers: covers, start: start, end: end)
+        }
+    }
+
+    func followCorrectedFace(for asset: PhotoAssetRecord, cover: GalleryRedaction, times: [CMTime]) async throws -> [GalleryCoverKeyframe] {
+        let tracks = try await trackCovers(for: asset) { video in
+            [cover.id: try await GalleryVideoTracking.followCorrectedFace(asset: video, cover: cover, times: times)]
+        }
+        guard let poses = tracks[cover.id] else { throw GalleryVideoTracking.TrackingError.lost }
+        return poses
+    }
+
+    private func trackCovers(for asset: PhotoAssetRecord,
+                             perform: @escaping @Sendable (AVAsset) async throws -> [UUID: [GalleryCoverKeyframe]]) async throws -> [UUID: [GalleryCoverKeyframe]] {
         guard lock.isUnlocked else { throw PrivateMediaStore.StoreError.locked }
         let generation = operationGeneration
+        let operation = UUID()
+        let previous = trackingTask
+        previous?.cancel()
+        trackingOperation = operation
+        defer { if trackingOperation == operation { trackingTask = nil } }
+        _ = try? await previous?.value
+        try Task.checkCancellation()
+        guard trackingOperation == operation, generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
         var source: URL?
         do {
             let video: AVAsset
-            if asset.source == .privateLibrary { source = try await privateSourceURL(asset); video = AVURLAsset(url: source!) }
-            else { video = try await library.videoAsset(for: asset) }
+            if asset.source == .privateLibrary {
+                let materialized = try await privateSourceURL(asset)
+                source = materialized
+                video = try GalleryLocalMovie.asset(at: materialized)
+            } else {
+                video = try await library.videoAsset(for: asset)
+            }
             try Task.checkCancellation()
-            guard generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
-            let task = Task.detached(priority: .userInitiated) { try await GalleryVideoTracking.track(asset: video, cover: cover, start: start, end: end) }
+            guard trackingOperation == operation, generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
+            let task = Task.detached(priority: .userInitiated) { try await perform(video) }
             trackingTask = task
             let frames = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
-            if let source { try await workStore.remove(source) }
-            guard generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
-            trackingTask = nil
+            if let source { await releaseWorkFile(source) }
+            guard trackingOperation == operation, generation == operationGeneration, lock.isUnlocked, !Task.isCancelled else { throw CancellationError() }
             return frames
-        } catch { trackingTask = nil; if let source { try? await workStore.remove(source) }; throw error }
+        } catch { if let source { await releaseWorkFile(source) }; throw error }
     }
 
     func saveSharingPreset(_ preset: GallerySharingPreset) {
@@ -1216,7 +1345,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         }
     }
 
-    func suggestSensitiveAreas(in image: CGImage, options: GalleryDetectionOptions) async throws -> [GalleryRedaction] {
+    func suggestSensitiveAreas(in image: CGImage, options: GalleryDetectionOptions, refineEdges: Bool = false) async throws -> [GalleryRedaction] {
         guard lock.isUnlocked, !isResetting else { throw CancellationError() }
         let generation = operationGeneration
         let previous = detectionTask
@@ -1224,7 +1353,9 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         try Task.checkCancellation()
         guard generation == operationGeneration, lock.isUnlocked else { throw CancellationError() }
         let id = UUID(); detectionOperation = id
-        let worker = Task.detached(priority: .userInitiated) { try GalleryRedactionSuggestions.detect(in: image, options: options) }
+        let worker = Task.detached(priority: .userInitiated) {
+            try GalleryRedactionSuggestions.detect(in: image, options: options, refineEdges: refineEdges)
+        }
         detectionTask = worker
         defer { if detectionOperation == id { detectionTask = nil } }
         let areas = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
@@ -1480,8 +1611,7 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
         guard !isProcessing else { return }
         let urls = shareExportLifecycle.dismissAll()
         sharePayload = nil
-        for url in urls { try? await exportStore.remove(url) }
-        hasTemporaryShareFiles = false
+        await discardReviewFiles(urls)
     }
 
     func finishShare() {
@@ -1496,22 +1626,76 @@ final class GalleryViewModel: NSObject, ObservableObject, PHPhotoLibraryChangeOb
             processingMessage = nil
         }
         guard !exportURLs.isEmpty else { return }
+        Task { await discardReviewFiles(exportURLs) }
+    }
+
+    private static let reviewCleanupError = "A temporary share could not be removed. Retry cleanup in Settings."
+    private static let temporaryCleanupError = "Temporary media could not be removed. Retry cleanup in Settings."
+
+    func releaseWorkFile(_ url: URL) async {
         let generation = operationGeneration
-        Task {
-            do {
-                for url in exportURLs { try await exportStore.remove(url) }
-                if generation == operationGeneration { hasTemporaryShareFiles = false }
-            } catch { errorMessage = "A temporary share could not be removed. Retry cleanup in Settings." }
+        do { try await workStore.remove(url) }
+        catch {
+            guard generation == operationGeneration else { return }
+            needsWorkCleanup = true
+            hasTemporaryShareFiles = true
+            errorMessage = Self.temporaryCleanupError
+        }
+    }
+
+    @discardableResult
+    private func discardReviewFiles(_ urls: [URL]) async -> Bool {
+        let generation = operationGeneration
+        let cleanup = UUID()
+        if !clearingTemporaryExports, lockCleanup == nil { lastReviewCleanup = cleanup }
+        do {
+            let remaining = try await exportStore.discard(urls)
+            if generation == operationGeneration, cleanup == lastReviewCleanup, sharePayload == nil {
+                hasTemporaryShareFiles = remaining || needsWorkCleanup
+            }
+            return true
+        } catch {
+            if generation == operationGeneration, cleanup == lastReviewCleanup {
+                hasTemporaryShareFiles = true
+                errorMessage = Self.reviewCleanupError
+            }
+            return false
         }
     }
 
     func purgeTemporaryExports() async {
         guard !isResetting, !isProcessing else { return }
-        do {
-            try await exportStore.purgeAll()
-            if !privateUnlocked { try await workStore.reset() }
-            hasTemporaryShareFiles = false
-        } catch { errorMessage = error.localizedDescription }
+        guard sharePayload == nil else {
+            errorMessage = "Close the share preview before clearing temporary shares."
+            return
+        }
+        let generation = operationGeneration
+        clearingTemporaryExports = true
+        defer { clearingTemporaryExports = false }
+        let cleared = await cleanTemporaryMedia(endWorkSession: false)
+        guard generation == operationGeneration else { return }
+        if !cleared { errorMessage = Self.temporaryCleanupError }
+        else if errorMessage == Self.reviewCleanupError || errorMessage == Self.temporaryCleanupError { errorMessage = nil }
+    }
+
+    private func cleanTemporaryMedia(endWorkSession: Bool) async -> Bool {
+        let generation = operationGeneration
+        let cleanup = UUID()
+        lastReviewCleanup = cleanup
+        async let clearExports: Void? = try? exportStore.reset()
+        let workCleared: Bool
+        if endWorkSession { workCleared = (try? await workStore.reset()) != nil }
+        else { workCleared = (try? await workStore.removeAbandoned()) != nil }
+        let cleared = await clearExports != nil && workCleared
+        if generation == operationGeneration {
+            needsWorkCleanup = !workCleared
+            if cleanup == lastReviewCleanup {
+                hasTemporaryShareFiles = !cleared || sharePayload != nil
+            } else if !workCleared {
+                hasTemporaryShareFiles = true
+            }
+        }
+        return cleared
     }
 
     private func beginObservingLibraryChangesIfNeeded() {

@@ -12,7 +12,7 @@ struct GalleryStorageView: View {
                 LabeledContent("Recently Deleted", value: size(model.deletedBytes))
                 LabeledContent("Playback & work files", value: size(model.scratchBytes))
                 LabeledContent("Share copies", value: size(model.exportBytes))
-                Button("Clear Temporary Share Copies", systemImage: "trash") { Task { await model.purgeTemporaryExports(); await model.refreshStorage() } }
+                Button("Clear Temporary Media", systemImage: "trash") { Task { await model.purgeTemporaryExports(); await model.refreshStorage() } }
                     .disabled(model.isProcessing || model.shareRequest != nil)
             }
             Section("Albums") {

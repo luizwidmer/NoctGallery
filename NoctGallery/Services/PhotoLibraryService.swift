@@ -28,6 +28,13 @@ final class PhotoLibraryService {
     }
 
     private let imageManager = PHCachingImageManager()
+    private let readAuthorizationStatus: @MainActor () -> PHAuthorizationStatus
+
+    init(authorizationStatus: @escaping @MainActor () -> PHAuthorizationStatus = {
+        PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    }) {
+        readAuthorizationStatus = authorizationStatus
+    }
 
     /// Keep every original component; edited or unknown resource sets fail closed.
     func originalFile(for record: PhotoAssetRecord, workStore: MediaWorkStore, session: UUID) async throws -> PreparedGalleryMedia {
@@ -60,12 +67,16 @@ final class PhotoLibraryService {
                 guard let suffix = GalleryOriginalFormats.suffix(for: resource.uniformTypeIdentifier) else { throw LibraryError.unsupportedOriginal }
                 let url = try await workStore.allocate(extension: suffix, session: session)
                 allocated.append(url)
-                try await OriginalResourceWriter.write(resource, to: url)
+                try await OriginalResourceWriter.write(resource, to: url, maximumBytes: PrivateMediaStore.maximumBytes - total)
                 try Task.checkCancellation()
                 let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                 guard size > 0, size <= PrivateMediaStore.maximumBytes - total else { throw PrivateMediaStore.StoreError.mediaTooLarge }
                 total += size
-                originals.append(.init(url: url, fileExtension: suffix, role: try role(resource), typeIdentifier: resource.uniformTypeIdentifier))
+                let resourceRole = try role(resource)
+                if resourceRole == .video || resourceRole == .pairedVideo {
+                    try await GalleryLocalMovie.requireSelfContainedMedia(in: GalleryLocalMovie.asset(at: url))
+                }
+                originals.append(.init(url: url, fileExtension: suffix, role: resourceRole, typeIdentifier: resource.uniformTypeIdentifier))
             }
             let thumbnail = try await thumbnail(for: record, targetSize: CGSize(width: 600, height: 600))
             guard let preview = thumbnail.jpegData(compressionQuality: 0.85) else { throw LibraryError.imageUnavailable }
@@ -103,7 +114,7 @@ final class PhotoLibraryService {
     }
 
     var authorizationStatus: PHAuthorizationStatus {
-        PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        readAuthorizationStatus()
     }
 
     func requestAuthorization() async -> PHAuthorizationStatus {
@@ -228,19 +239,22 @@ final class PhotoLibraryService {
 private final class OriginalResourceWriter: @unchecked Sendable {
     private let lock = NSLock()
     private let output: FileHandle
+    private let maximumBytes: Int
     private var count = 0
     private var failure: Error?
     private var request: PHAssetResourceDataRequestID?
     private var continuation: CheckedContinuation<Void, Error>?
     private var finished = false
 
-    private init(url: URL) throws {
+    private init(url: URL, maximumBytes: Int) throws {
+        guard maximumBytes > 0 else { throw PrivateMediaStore.StoreError.mediaTooLarge }
+        self.maximumBytes = maximumBytes
         try MediaFileProtection.createFile(url)
         output = try FileHandle(forWritingTo: url)
     }
 
-    static func write(_ resource: PHAssetResource, to url: URL) async throws {
-        let writer = try OriginalResourceWriter(url: url)
+    static func write(_ resource: PHAssetResource, to url: URL, maximumBytes: Int) async throws {
+        let writer = try OriginalResourceWriter(url: url, maximumBytes: maximumBytes)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 writer.lock.withLock { writer.continuation = continuation }
@@ -259,7 +273,7 @@ private final class OriginalResourceWriter: @unchecked Sendable {
             guard !finished else { return nil }
             guard failure == nil else { return request }
             do {
-                guard data.count <= PrivateMediaStore.maximumBytes - count else { throw PrivateMediaStore.StoreError.mediaTooLarge }
+                guard data.count <= maximumBytes - count else { throw PrivateMediaStore.StoreError.mediaTooLarge }
                 try output.write(contentsOf: data)
                 count += data.count
                 return nil

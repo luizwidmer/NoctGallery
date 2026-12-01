@@ -57,7 +57,7 @@ struct KeychainPrivateMediaKeyStore: PrivateMediaKeyStore {
 /// File-system operations are actor-serialized, including lock/reset/import.
 actor PrivateMediaStore {
     enum StoreError: LocalizedError {
-        case locked, keyUnavailable, invalidRecord, mediaTooLarge, resetPending
+        case locked, keyUnavailable, invalidRecord, mediaTooLarge, resetPending, tooManyTags
         var errorDescription: String? {
             switch self {
             case .locked: "Unlock the private gallery to continue."
@@ -65,6 +65,7 @@ actor PrivateMediaStore {
             case .invalidRecord: "This private item is damaged or could not be authenticated."
             case .mediaTooLarge: "Private media must be between 1 byte and 1 GB."
             case .resetPending: "A private gallery reset must finish before opening it."
+            case .tooManyTags: "Each item can have up to 32 tags. Remove tags from the full item or add fewer tags."
             }
         }
     }
@@ -165,6 +166,7 @@ actor PrivateMediaStore {
             try output.synchronize()
             try seal(JSONEncoder().encode(record), to: staging.appendingPathComponent("record.sealed"), key: key, context: id + ":record")
             try seal(thumbnail, to: staging.appendingPathComponent("thumbnail.sealed"), key: key, context: id + ":thumbnail")
+            try Task.checkCancellation()
             try manager.moveItem(at: staging, to: itemDirectory(id))
             return asset
         } catch { try? manager.removeItem(at: staging); throw error }
@@ -230,6 +232,7 @@ actor PrivateMediaStore {
             }
             try seal(JSONEncoder().encode(record), to: staging.appendingPathComponent("record.sealed"), key: key, context: id + ":record")
             try seal(thumbnail, to: staging.appendingPathComponent("thumbnail.sealed"), key: key, context: id + ":thumbnail")
+            try Task.checkCancellation()
             try manager.moveItem(at: staging, to: itemDirectory(id))
             return asset
         } catch { try? manager.removeItem(at: staging); throw error }
@@ -576,6 +579,28 @@ actor PrivateMediaStore {
         return value
     }
 
+    func editSmartAlbums(_ change: GallerySmartAlbumChange, session expected: UUID) throws -> GalleryOrganization {
+        try requireSession(expected)
+        var value = try organization()
+        var albums = value.savedSmartAlbums
+        switch change {
+        case .save(let album, let replacing):
+            let index = albums.firstIndex { $0.id == album.id }
+            if replacing {
+                guard let index else { throw StoreError.invalidRecord }
+                albums[index] = album
+            } else {
+                guard index == nil else { throw StoreError.invalidRecord }
+                albums.append(album)
+            }
+        case .delete(let id):
+            albums.removeAll { $0.id == id }
+        }
+        value.smartAlbums = albums.isEmpty ? nil : albums
+        try saveOrganization(value)
+        return value
+    }
+
     func organize(ids: Set<String>, edit: GalleryOrganizationEdit, session expected: UUID) throws -> GalleryOrganization {
         try requireSession(expected)
         guard !ids.isEmpty, ids.count <= 500 else { throw StoreError.invalidRecord }
@@ -586,6 +611,7 @@ actor PrivateMediaStore {
             switch edit {
             case .favorite(let flag): item.favorite = flag
             case .tags(let tags): item.tags = tags
+            case .addTags(let tags): item.tags = try GalleryOrganization.tags(adding: tags, to: item.tags)
             case .description(let caption, let notes): item.caption = caption; item.notes = notes
             case .photoEdits(let edits):
                 item.photoEdits = try edits?.validated()
@@ -824,6 +850,20 @@ actor PrivateMediaStore {
 }
 
 enum MediaFileProtection {
+    static func removeIfPresent(_ url: URL, using manager: FileManager) throws {
+        do { try manager.removeItem(at: url) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+    }
+
+    static func contentsIfPresent(_ directory: URL, using manager: FileManager) throws -> [URL] {
+        do {
+            let attributes = try manager.attributesOfItem(atPath: directory.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw PrivateMediaStore.StoreError.invalidRecord }
+            return try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        }
+        catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile { return [] }
+    }
+
     static func prepareDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete])
@@ -849,8 +889,13 @@ enum MediaFileProtection {
 /// playback. Callers own exact leases; launch and lock invalidate old leases.
 actor MediaWorkStore {
     private let root: URL
+    private let manager: FileManager
     private var session = UUID()
-    init(root: URL? = nil) {
+    private var sessionPrefix: String { session.uuidString.lowercased() + "-" }
+    private var releasedFiles: Set<String> = []
+
+    init(root: URL? = nil, fileManager: FileManager = .default) {
+        self.manager = fileManager
         self.root = root ?? FileManager.default.temporaryDirectory.appendingPathComponent("NoctGalleryMediaWork", isDirectory: true)
     }
     func currentSession() -> UUID { session }
@@ -864,7 +909,7 @@ actor MediaWorkStore {
         guard session == expected else { throw CancellationError() }
         guard GalleryOriginalFormats.extensions.contains(suffix) else { throw PrivateMediaStore.StoreError.invalidRecord }
         try MediaFileProtection.prepareDirectory(root)
-        return root.appendingPathComponent(UUID().uuidString.lowercased() + "." + suffix)
+        return root.appendingPathComponent(sessionPrefix + UUID().uuidString.lowercased() + "." + suffix)
     }
     func write(_ data: Data, extension suffix: String, session expected: UUID) throws -> URL {
         let url = try allocate(extension: suffix, session: expected)
@@ -876,10 +921,29 @@ actor MediaWorkStore {
     }
     func remove(_ url: URL) throws {
         guard url.standardizedFileURL.deletingLastPathComponent() == root.standardizedFileURL else { throw PrivateMediaStore.StoreError.invalidRecord }
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        let name = url.lastPathComponent
+        do {
+            try MediaFileProtection.removeIfPresent(url, using: manager)
+            releasedFiles.remove(name)
+        } catch {
+            if name.hasPrefix(sessionPrefix) { releasedFiles.insert(name) }
+            throw error
+        }
     }
     func reset() throws {
         session = UUID()
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
+        releasedFiles.removeAll()
+        try MediaFileProtection.removeIfPresent(root, using: manager)
+    }
+
+    /// Only released files and previous sessions are safe to remove while another player is open.
+    func removeAbandoned() throws {
+        var firstFailure: Error?
+        for url in try MediaFileProtection.contentsIfPresent(root, using: manager)
+        where !url.lastPathComponent.hasPrefix(sessionPrefix) || releasedFiles.contains(url.lastPathComponent) {
+            do { try remove(url) }
+            catch { firstFailure = firstFailure ?? error }
+        }
+        if let firstFailure { throw firstFailure }
     }
 }
